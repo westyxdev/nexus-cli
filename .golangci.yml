@@ -1,0 +1,14 @@
+version: "2"
+
+linters:
+  settings:
+    errcheck:
+      # A CLI writes its own display output through these; a failed write to
+      # the terminal/pipe is not actionable and checking every print
+      # statement is pure noise. Data that actually persists (files, HTTP
+      # bodies) goes through a different, checked call - see wxfile.Write's
+      # bufio.Writer.Flush() and the Close() calls fixed individually.
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln

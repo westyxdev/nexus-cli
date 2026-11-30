@@ -1,0 +1,203 @@
+package cmd
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/westyxdev/nexus-cli/internal/clierror"
+	"github.com/westyxdev/nexus-cli/internal/selfupdate"
+	"github.com/westyxdev/nexus-cli/internal/semverx"
+	"github.com/westyxdev/nexus-cli/internal/termx"
+	"github.com/westyxdev/nexus-cli/internal/updatecheck"
+)
+
+var (
+	updateChecker  *updatecheck.Checker
+	updateDeadline time.Time
+	cachedEntry    *updatecheck.CacheEntry
+)
+
+var rootCmd = &cobra.Command{
+	Use:   "westyx",
+	Short: "Westyx CLI - developer companion for the Westyx platform",
+	// Errors and usage are rendered by renderExecuteError, which knows
+	// --format and prints the usage block only for a usage error.
+	SilenceUsage:  true,
+	SilenceErrors: true,
+}
+
+func versionCachePath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	cacheDir := filepath.Join(dir, "westyx", "cache")
+	if err := os.MkdirAll(cacheDir, 0700); err != nil {
+		return "", err
+	}
+	return filepath.Join(cacheDir, "version-check.json"), nil
+}
+
+func resolveExecPath() (string, error) {
+	p, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(p)
+}
+
+func Execute(version string) error {
+	rootCmd.Version = version
+	rootCmd.SetVersionTemplate(plainVersionLine(version))
+	executed, err := rootCmd.ExecuteC()
+	if err != nil {
+		renderExecuteError(executed, err)
+	}
+	return err
+}
+
+// renderExecuteError prints a failed command's error to stderr in the
+// requested format, and the usage block only for a usage error. The exit code
+// is main's job (clierror.ExitCode).
+func renderExecuteError(cmd *cobra.Command, err error) {
+	if clierror.IsSilent(err) {
+		return
+	}
+	if cmd == nil {
+		cmd = rootCmd
+	}
+	out := cmd.ErrOrStderr()
+	if format, _ := rootCmd.PersistentFlags().GetString("format"); format == "json" {
+		// One envelope for every command: both keys always present, so a
+		// script can read them without knowing which command failed.
+		enc := json.NewEncoder(out)
+		enc.Encode(map[string]string{ //nolint:errcheck
+			"error":   clierror.Reason(err),
+			"message": err.Error(),
+		})
+		return
+	}
+	fmt.Fprintln(out, "Error:", err.Error())
+	if clierror.ShouldShowUsage(err) {
+		fmt.Fprintln(out, cmd.UsageString())
+	}
+}
+
+func init() {
+	registerPersistentFlags()
+	// Wrap flag parse errors so main.go exits 2 (usage error) not 1.
+	rootCmd.SetFlagErrorFunc(registerFlagErrorFunc)
+	rootCmd.PersistentPreRunE = registerPreRunE
+	rootCmd.PersistentPostRunE = registerPostRunE
+}
+
+func registerPersistentFlags() {
+	rootCmd.PersistentFlags().String("tenant", "", "Override active tenant for this command")
+	rootCmd.PersistentFlags().String("project", "", "Override active project for this command")
+	rootCmd.PersistentFlags().StringP("format", "f", "table", "Output format: table, json, plain")
+	rootCmd.PersistentFlags().BoolP("quiet", "q", false, "Suppress non-essential output")
+	rootCmd.PersistentFlags().String("endpoint", "", "Override API endpoint")
+	rootCmd.PersistentFlags().Bool("no-browser", false, "Force Device Flow authentication")
+	rootCmd.PersistentFlags().Bool("debug", false, "Trace HTTP requests to stderr (also WESTYX_DEBUG=1)")
+}
+
+func registerFlagErrorFunc(_ *cobra.Command, err error) error {
+	return clierror.ErrInvocation(err.Error())
+}
+
+func registerPreRunE(cmd *cobra.Command, _ []string) error {
+	registerDeprecationWarning(cmd)
+	registerBackgroundFetch(cmd)
+	return nil
+}
+
+func registerDeprecationWarning(cmd *cobra.Command) {
+	// Deprecation warning: evaluated from cache on every invocation, not TTY-gated.
+	if cachePath, err := versionCachePath(); err == nil {
+		if entry, err := updatecheck.ReadCache(cachePath); err == nil {
+			if updatecheck.IsDeprecated(rootCmd.Version, entry.DeprecatedBelow) {
+				cmd.PrintErrln("✗ This version of westyx is deprecated. Please upgrade immediately.")
+			}
+		}
+	}
+}
+
+func registerBackgroundFetch(cmd *cobra.Command) {
+	// Background fetch: gated on TTY, env vars, command name, and 24h cache TTL.
+	isTTY := termx.IsTerminal(os.Stdout)
+	noUpdateCheck := os.Getenv("WESTYX_NO_UPDATE_CHECK") != ""
+	hasToken := os.Getenv("WESTYX_TOKEN") != ""
+	if updatecheck.ShouldFetch(isTTY, noUpdateCheck, hasToken, cmd.Name()) {
+		cachePath, err := versionCachePath()
+		if err == nil {
+			existing, _ := updatecheck.ReadCache(cachePath)
+			if existing != nil {
+				cachedEntry = existing
+			}
+			// Only fetch if cache is stale or missing.
+			if existing == nil || !updatecheck.IsFresh(*existing, time.Now()) {
+				registerStartFetch(cmd, cachePath)
+			}
+		}
+	}
+}
+
+func registerStartFetch(cmd *cobra.Command, cachePath string) {
+	origin := os.Getenv("WESTYX_UPDATE_URL")
+	if origin == "" {
+		origin = selfupdate.DefaultOrigin
+	}
+	manifestURL := updatecheck.StableManifestURL(origin)
+	updateDeadline = time.Now().Add(2 * time.Second)
+	updateChecker = updatecheck.StartChecker(cmd.Context(), http.DefaultClient, manifestURL, cachePath)
+}
+
+func registerPostRunE(cmd *cobra.Command, _ []string) error {
+	var entry *updatecheck.CacheEntry
+
+	if updateChecker != nil {
+		// Harvest the goroutine result within the remaining 2s budget.
+		entry = updateChecker.Wait(updateDeadline)
+		updateChecker = nil
+	}
+
+	// Fall back to the cache read from pre-run (or re-read if no fetch was launched).
+	if entry == nil {
+		entry = cachedEntry
+	}
+	cachedEntry = nil
+
+	if entry == nil || semverx.Compare(rootCmd.Version, entry.LatestVersion) >= 0 {
+		return nil
+	}
+	execPath, err := resolveExecPath()
+	managed := err == nil && selfupdate.DetectManaged(execPath)
+	cmd.PrintErrln(updatecheck.NagLine(entry.LatestVersion, rootCmd.Version, managed, runtime.GOOS))
+	return nil
+}
+
+// exactArgs wraps cobra.ExactArgs so arg-count violations exit 2 (usage error).
+func exactArgs(n int) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		if err := cobra.ExactArgs(n)(cmd, args); err != nil {
+			return clierror.ErrInvocation(err.Error())
+		}
+		return nil
+	}
+}
+
+// maxArgs wraps cobra.MaximumNArgs so arg-count violations exit 2 (usage error).
+func maxArgs(n int) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		if err := cobra.MaximumNArgs(n)(cmd, args); err != nil {
+			return clierror.ErrInvocation(err.Error())
+		}
+		return nil
+	}
+}

@@ -1,0 +1,151 @@
+package cmd
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/spf13/cobra"
+	"github.com/westyxdev/nexus-cli/internal/api"
+	"github.com/westyxdev/nexus-cli/internal/clierror"
+	"github.com/westyxdev/nexus-cli/internal/config"
+	"github.com/westyxdev/nexus-cli/internal/output"
+	"github.com/westyxdev/nexus-cli/internal/projectconfig"
+)
+
+var projectCmd = &cobra.Command{
+	Use:   "project",
+	Short: "Manage projects",
+}
+
+var projectListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List available projects",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		return RunProjectList(cmd.Context(), env)
+	},
+}
+
+var projectSetCmd = &cobra.Command{
+	Use:   "set <id|name>",
+	Short: "Set the active project",
+	Args:  exactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+
+		// Resolve --tenant: looks up name→ID via API to get both ID and Name
+		// for an atomic tenant+project update. The standard resolveContext path
+		// inside newEnv handles --tenant as a raw ID; this resolves it fully.
+		var newTenantRef *config.NamedRef
+		if tenantArg, _ := cmd.Flags().GetString("tenant"); tenantArg != "" {
+			tenants, err := env.Client.GetTenants(cmd.Context())
+			if err != nil {
+				return err
+			}
+			resolved, err := api.ResolveArg(tenantArg, tenants)
+			if err != nil {
+				return err
+			}
+			env.TenantID = resolved.ID
+			newTenantRef = &config.NamedRef{ID: resolved.ID, Name: resolved.Name}
+		}
+
+		return RunProjectSet(cmd.Context(), env, args[0], newTenantRef)
+	},
+}
+
+func init() {
+	projectListCmd.Flags().String("tenant", "", "Override tenant")
+	projectSetCmd.Flags().String("tenant", "", "Override tenant")
+	projectCmd.AddCommand(projectListCmd, projectSetCmd)
+	rootCmd.AddCommand(projectCmd)
+}
+
+// RunProjectList is the testable entry point for westyx project list.
+func RunProjectList(ctx context.Context, env *Env) error {
+	if env.TenantID == "" {
+		return clierror.ErrUsage("no active tenant - run 'westyx tenant set <name>' or pass --tenant")
+	}
+
+	projects, err := env.Client.GetProjects(ctx, env.TenantID)
+	if err != nil {
+		return err
+	}
+
+	return output.Print(env.Out, "ID\tNAME\tTIER\tACTIVE", output.WrapProjects(projects), env.Format, env.ProjectID)
+}
+
+// RunProjectSet is the testable entry point for westyx project set.
+// newTenantRef, when non-nil, triggers an atomic tenant + project update.
+func RunProjectSet(ctx context.Context, env *Env, projectArg string, newTenantRef *config.NamedRef) error {
+	if env.TenantID == "" {
+		return clierror.ErrUsage("no active tenant - run 'westyx tenant set <name>' or pass --tenant")
+	}
+
+	projects, err := env.Client.GetProjects(ctx, env.TenantID)
+	if err != nil {
+		return err
+	}
+
+	resolved, err := api.ResolveArg(projectArg, projects)
+	if err != nil {
+		return err
+	}
+
+	cfg, err := env.Store.Load()
+	if err != nil {
+		return err
+	}
+
+	if newTenantRef != nil {
+		cfg.Context.Tenant = *newTenantRef
+	}
+	cfg.Context.Project = config.NamedRef{ID: resolved.ID, Name: resolved.Name}
+
+	if err := env.Store.Save(cfg); err != nil {
+		return err
+	}
+
+	if err := projectConfigUpdate(env, func(c projectconfig.Config) projectconfig.Config {
+		return projectconfig.Config{
+			Tenant: cfg.Context.Tenant.ID, TenantName: cfg.Context.Tenant.Name,
+			Project: resolved.ID, ProjectName: resolved.Name,
+			Environment: c.Environment,
+		}
+	}); err != nil {
+		return err
+	}
+
+	if !env.Quiet {
+		fmt.Fprintf(env.Out, "✓ Active project set to: %s (%s)\n", resolved.Name, resolved.ID)
+	}
+	return nil
+}
+
+// projectConfigUpdate prompts to update .westyx/config, applying makeConfig to
+// the currently-parsed config before writing it back. It is a no-op when the
+// file is absent, when quiet, or when non-interactive (no input reader).
+func projectConfigUpdate(env *Env, makeConfig func(current projectconfig.Config) projectconfig.Config) error {
+	westYXConfig := workspaceConfigPath(env.CWD)
+	if _, err := os.Stat(westYXConfig); err != nil {
+		return nil
+	}
+	if env.Quiet || env.In == nil {
+		return nil
+	}
+	if !confirm("Update .westyx/config?", env.In, env.Out) {
+		return nil
+	}
+	current, err := projectconfig.Parse(westYXConfig)
+	if err != nil {
+		return err
+	}
+	return projectconfig.Write(westYXConfig, makeConfig(current))
+}

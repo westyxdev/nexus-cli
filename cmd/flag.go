@@ -1,0 +1,65 @@
+package cmd
+
+import (
+	"github.com/spf13/cobra"
+)
+
+var flagCmd = &cobra.Command{
+	Use:   "flag",
+	Short: "Manage feature flags",
+}
+
+var flagGetCmd = &cobra.Command{
+	Use:   "get <key>",
+	Short: "Get a feature flag value",
+	Args:  exactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		service, _ := cmd.Flags().GetString("service")
+		noticeIfDefaultEnvironmentForArg(env, service)
+		return RunResourceGet(cmd.Context(), env, env.Client, flagKind, args[0], service, env.Environment)
+	},
+}
+
+var flagSetCmd = &cobra.Command{
+	Use:   "set <key> <value>",
+	Short: "Set a feature flag value",
+	Args:  exactArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		service, _ := cmd.Flags().GetString("service")
+		noticeIfDefaultEnvironmentForArg(env, service)
+		return RunResourceSet(cmd.Context(), env, env.Client, flagKind, ResourceSetArgs{
+			Key: args[0], Value: args[1], Service: service, Environment: env.Environment,
+		})
+	},
+}
+
+var flagListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List feature flags",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		service, _ := cmd.Flags().GetString("service")
+		noticeIfDefaultEnvironmentForArg(env, service)
+		return RunResourceList(cmd.Context(), env, env.Client, flagKind, service, env.Environment)
+	},
+}
+
+func init() {
+	for _, sub := range []*cobra.Command{flagGetCmd, flagSetCmd, flagListCmd} {
+		sub.Flags().String("service", "", "Filter by service ID or name")
+		sub.Flags().String("env", "", "Target environment")
+	}
+	flagCmd.AddCommand(flagGetCmd, flagSetCmd, flagListCmd)
+	rootCmd.AddCommand(flagCmd)
+}

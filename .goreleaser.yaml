@@ -1,0 +1,87 @@
+version: 2
+
+project_name: westyx
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: westyx
+    main: .
+    binary: westyx
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: westyx
+    ids: [westyx]
+    name_template: "westyx-{{ .Os }}-{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+
+checksum:
+  name_template: "westyx_{{ .Version }}_checksums.txt"
+  algorithm: sha256
+
+signs:
+  - cmd: gpg
+    args:
+      - "--batch"
+      - "--yes"
+      - "--local-user"
+      - "releases@westyx.dev"
+      - "--output"
+      - "${signature}"
+      - "--detach-sign"
+      - "${artifact}"
+    artifacts: checksum
+
+nfpms:
+  - id: packages
+    ids: [westyx]
+    package_name: westyx-cli
+    vendor: Westyx
+    homepage: https://westyx.dev
+    maintainer: "Westyx <releases@westyx.dev>"
+    description: "Westyx CLI - secrets, configs, feature flags. One platform."
+    license: "Proprietary"
+    formats:
+      - deb
+      - rpm
+    bindir: /usr/local/bin
+
+homebrew_casks:
+  - name: westyx
+    ids: [westyx]
+    binaries: [westyx]
+    commit_author:
+      name: goreleaser-bot
+      email: releases@westyx.dev
+    commit_msg_template: "chore: update westyx formula to {{ .Tag }}"
+    repository:
+      owner: westyxdev
+      name: homebrew-cli
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    homepage: "https://westyx.dev"
+    description: "Westyx CLI - secrets, configs, feature flags. One platform."
+    license: "Proprietary"
+
+release:
+  prerelease: auto
+
+changelog:
+  disable: true

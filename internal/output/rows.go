@@ -1,0 +1,202 @@
+package output
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"time"
+
+	"github.com/westyxdev/nexus-cli/internal/api"
+)
+
+// TenantRow adapts api.Tenant to the Row interface for table/plain output.
+// The anonymous embedding preserves api.Tenant's JSON shape so JSON output
+// is byte-identical to encoding the underlying slice.
+type TenantRow struct {
+	api.Tenant
+}
+
+func (r TenantRow) RowID() string { return r.ID }
+func (r TenantRow) Plain() string { return r.Name }
+func (r TenantRow) Cells(active bool) []string {
+	marker := ""
+	if active {
+		marker = "*"
+	}
+	return []string{r.ID, r.Name, r.Role, marker}
+}
+
+// ProjectRow adapts api.Project to the Row interface.
+type ProjectRow struct {
+	api.Project
+}
+
+func (r ProjectRow) RowID() string { return r.ID }
+func (r ProjectRow) Plain() string { return r.Name }
+func (r ProjectRow) Cells(active bool) []string {
+	marker := ""
+	if active {
+		marker = "*"
+	}
+	return []string{r.ID, r.Name, r.Tier, marker}
+}
+
+// NotSet is shown for a secret that is declared and has no value.
+const NotSet = "(not set)"
+
+// ResourceRow adapts api.Resource to the Row interface for list output.
+// ServiceName drives the SERVICE column; Environment (promoted from the
+// embedded Resource, set by the caller from the resolved service before
+// wrapping) drives the ENVIRONMENT column and the JSON "environment" key -
+// disambiguates same-named services across environments. Masked redacts the
+// value in table output (secrets only) and is excluded from JSON, which
+// otherwise keeps the api.Resource shape (kind, key, value, service_id,
+// environment).
+type ResourceRow struct {
+	api.Resource
+	ServiceName string `json:"-"`
+	Masked      bool   `json:"-"`
+}
+
+func (r ResourceRow) RowID() string { return r.Key }
+func (r ResourceRow) Plain() string { return r.Key + "=" + r.Value }
+func (r ResourceRow) Cells(_ bool) []string {
+	value := r.Value
+	switch {
+	case r.NotSet:
+		value = NotSet
+	case r.Masked:
+		value = Mask
+	}
+	return []string{r.ServiceName, r.Environment, r.Key, value}
+}
+
+// SnapshotRow adapts api.Snapshot to the Row interface for list output.
+type SnapshotRow struct {
+	api.Snapshot
+}
+
+func (r SnapshotRow) RowID() string { return r.ID }
+func (r SnapshotRow) Plain() string { return r.ID }
+func (r SnapshotRow) Cells(_ bool) []string {
+	name := r.Name
+	if name == "" {
+		name = "-"
+	}
+	return []string{
+		r.ID, name, r.Env,
+		FormatSnapshotCreated(r.CreatedAt),
+		AutoDeleteLabel(r.AutoDeleteAt),
+		strconv.Itoa(r.ServiceCount),
+	}
+}
+
+// WrapSnapshots wraps a slice of api.Snapshot into Row-implementing view rows.
+func WrapSnapshots(ss []api.Snapshot) []SnapshotRow {
+	rows := make([]SnapshotRow, len(ss))
+	for i, s := range ss {
+		rows[i] = SnapshotRow{Snapshot: s}
+	}
+	return rows
+}
+
+// FormatSnapshotCreated renders a snapshot's creation time for display:
+// local time zone, minute precision.
+func FormatSnapshotCreated(t time.Time) string {
+	return t.Local().Format("2006-01-02 15:04")
+}
+
+// AutoDeleteLabel renders a snapshot's auto-delete state: "keep" when pinned
+// (at == nil), "due" once the deadline has passed (cleanup pending),
+// otherwise "in N days" rounded to the nearest day (minimum 1).
+func AutoDeleteLabel(at *time.Time) string {
+	if at == nil {
+		return "keep"
+	}
+	d := time.Until(*at)
+	if d <= 0 {
+		return "due"
+	}
+	days := int(math.Round(d.Hours() / 24))
+	if days < 1 {
+		days = 1
+	}
+	return fmt.Sprintf("in %d days", days)
+}
+
+// ServiceRow adapts api.Service to the Row interface for list and get output
+// (table/plain; `service get -f json` encodes the single api.Service object directly).
+type ServiceRow struct {
+	api.Service
+}
+
+func (r ServiceRow) RowID() string { return r.ID }
+func (r ServiceRow) Plain() string { return r.Name }
+func (r ServiceRow) Cells(_ bool) []string {
+	endpoint := r.Endpoint
+	if endpoint == "" {
+		endpoint = "-"
+	}
+	umbrella := "-"
+	if r.IsUmbrella {
+		umbrella = "✓"
+	}
+	return []string{r.ID, r.Name, r.Kind, r.Env, endpoint, umbrella}
+}
+
+// WrapServices wraps a slice of api.Service into Row-implementing view rows.
+func WrapServices(ss []api.Service) []ServiceRow {
+	rows := make([]ServiceRow, len(ss))
+	for i, s := range ss {
+		rows[i] = ServiceRow{Service: s}
+	}
+	return rows
+}
+
+// EnvironmentRow adapts one allowed environment name to the Row interface.
+// Tier is denormalized onto every row (same value throughout) so json/plain
+// output carries it - the table view shows it once instead, as a preface
+// line above the header, since repeating an identical value per row there
+// would just be noise.
+type EnvironmentRow struct {
+	Name string `json:"name"`
+	Tier string `json:"tier"`
+}
+
+func (r EnvironmentRow) RowID() string { return r.Name }
+func (r EnvironmentRow) Plain() string { return r.Name }
+func (r EnvironmentRow) Cells(active bool) []string {
+	marker := ""
+	if active {
+		marker = "*"
+	}
+	return []string{r.Name, marker}
+}
+
+// WrapEnvironments wraps a project's allowed environment names into
+// Row-implementing view rows, denormalizing tier onto each one.
+func WrapEnvironments(tier string, names []string) []EnvironmentRow {
+	rows := make([]EnvironmentRow, len(names))
+	for i, n := range names {
+		rows[i] = EnvironmentRow{Name: n, Tier: tier}
+	}
+	return rows
+}
+
+// WrapTenants wraps a slice of api.Tenant into Row-implementing view rows.
+func WrapTenants(ts []api.Tenant) []TenantRow {
+	rows := make([]TenantRow, len(ts))
+	for i, t := range ts {
+		rows[i] = TenantRow{Tenant: t}
+	}
+	return rows
+}
+
+// WrapProjects wraps a slice of api.Project into Row-implementing view rows.
+func WrapProjects(ps []api.Project) []ProjectRow {
+	rows := make([]ProjectRow, len(ps))
+	for i, p := range ps {
+		rows[i] = ProjectRow{Project: p}
+	}
+	return rows
+}

@@ -1,0 +1,21 @@
+# Build output
+westyx
+westyx.exe
+dist/
+bin/
+
+# Test coverage (produced in CI, consumed by the SonarQube job)
+coverage.out
+
+# Westyx — local dev values, never commit
+*.wx
+!.westyx/example.wx
+
+# macOS
+.DS_Store
+
+# .env file
+.env
+
+# Local work files
+.work

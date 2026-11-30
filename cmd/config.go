@@ -1,0 +1,67 @@
+package cmd
+
+import (
+	"github.com/spf13/cobra"
+)
+
+var configCmd = &cobra.Command{
+	Use:   "config",
+	Short: "Manage configs",
+}
+
+var configGetCmd = &cobra.Command{
+	Use:   "get <key>",
+	Short: "Get a config value",
+	Args:  exactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		service, _ := cmd.Flags().GetString("service")
+		noticeIfDefaultEnvironmentForArg(env, service)
+		return RunResourceGet(cmd.Context(), env, env.Client, configKind, args[0], service, env.Environment)
+	},
+}
+
+var configSetCmd = &cobra.Command{
+	Use:   "set <key> <value>",
+	Short: "Set a config value",
+	Args:  exactArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		service, _ := cmd.Flags().GetString("service")
+		asJSON, _ := cmd.Flags().GetBool("json")
+		noticeIfDefaultEnvironmentForArg(env, service)
+		return RunResourceSet(cmd.Context(), env, env.Client, configKind, ResourceSetArgs{
+			Key: args[0], Value: args[1], Service: service, Environment: env.Environment, JSON: asJSON,
+		})
+	},
+}
+
+var configListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List configs",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		service, _ := cmd.Flags().GetString("service")
+		noticeIfDefaultEnvironmentForArg(env, service)
+		return RunResourceList(cmd.Context(), env, env.Client, configKind, service, env.Environment)
+	},
+}
+
+func init() {
+	for _, sub := range []*cobra.Command{configGetCmd, configSetCmd, configListCmd} {
+		sub.Flags().String("service", "", "Filter by service ID or name")
+		sub.Flags().String("env", "", "Target environment")
+	}
+	configSetCmd.Flags().Bool("json", false, "Parse value as raw JSON (number, boolean, object, array, null) instead of a string")
+	configCmd.AddCommand(configGetCmd, configSetCmd, configListCmd)
+	rootCmd.AddCommand(configCmd)
+}

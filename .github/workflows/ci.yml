@@ -1,0 +1,302 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    name: Lint, Test & Coverage
+    if: "!startsWith(github.ref, 'refs/tags/')"
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run golangci-lint
+        run: |
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v nexus-go-mod-cache:/go/pkg/mod \
+            -e GOTOOLCHAIN=auto \
+            docker.io/golangci/golangci-lint:v2.12.2 \
+            sh -ec '
+              cp -a /src /tmp/work
+              cd /tmp/work
+              golangci-lint run ./...
+            '
+      - name: Run go mod tidy check, govulncheck, go vet, and go test with coverage
+        run: |
+          mkdir -p "$PWD/_coverage"
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/_coverage:/out" \
+            -v nexus-go-mod-cache:/go/pkg/mod \
+            -v nexus-go-build-cache:/root/.cache/go-build \
+            -e GOTOOLCHAIN=auto \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            docker.io/library/golang:1.26.11 \
+            bash -ec '
+              cp -a /src /tmp/work
+              cd /tmp/work
+              echo "==> go mod tidy check"
+              go mod tidy
+              git diff --exit-code -- go.mod go.sum
+              echo "==> govulncheck"
+              go install golang.org/x/vuln/cmd/govulncheck@latest
+              govulncheck ./...
+              echo "==> go vet"
+              go vet ./...
+              echo "==> go test"
+              go test -coverprofile=/out/coverage.out -covermode=atomic ./...
+              chown -R "${HOST_UID}:${HOST_GID}" /out
+            '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage-reports
+          path: _coverage/coverage.out
+          retention-days: 7
+
+  package-check:
+    name: GoReleaser Snapshot Check
+    if: "!startsWith(github.ref, 'refs/tags/')"
+    needs: [lint-and-test]
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Run goreleaser snapshot build
+        run: |
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v nexus-go-mod-cache:/go/pkg/mod \
+            -v nexus-go-build-cache:/root/.cache/go-build \
+            -e GOTOOLCHAIN=auto \
+            --entrypoint "" \
+            docker.io/goreleaser/goreleaser:latest \
+            sh -ec '
+              cp -a /src /tmp/work
+              cd /tmp/work
+              git config --global --add safe.directory /tmp/work
+              goreleaser release --snapshot --skip=sign --clean
+            '
+
+  sonarqube:
+    name: SonarQube
+    if: github.ref == 'refs/heads/main'
+    needs: [lint-and-test]
+    runs-on: [self-hosted, build]
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: coverage-reports
+          path: .
+      - name: Run SonarQube scanner
+        env:
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$PWD:/usr/src" \
+            -e HOME=/tmp \
+            -e SONAR_USER_HOME=/tmp/.sonar \
+            -e SONAR_HOST_URL="$SONAR_HOST_URL" \
+            -e SONAR_TOKEN="$SONAR_TOKEN" \
+            docker.io/sonarsource/sonar-scanner-cli:12.1.0.3233_8.0.1 \
+            -Dsonar.working.directory=/tmp/sonar-work \
+            -Dsonar.host.url="$SONAR_HOST_URL" \
+            -Dsonar.token="$SONAR_TOKEN"
+
+  release:
+    name: GoReleaser (GitHub Release + Homebrew)
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: [self-hosted, build]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Verify tag format and origin/main ancestry
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if ! echo "$TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-(?:dev|beta)\.[0-9]+)?$'; then
+            echo "ERROR: Invalid release tag: $TAG"
+            exit 1
+          fi
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "ERROR: Tag $TAG is not on origin/main. Refusing to release."
+            exit 1
+          fi
+      - name: Build, sign, create GitHub Release, and update Homebrew tap
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          mkdir -p "$PWD/_dist"
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/_dist:/out" \
+            -v nexus-go-mod-cache:/go/pkg/mod \
+            -v nexus-go-build-cache:/root/.cache/go-build \
+            -e GOTOOLCHAIN=auto \
+            -e GITHUB_TOKEN="$GITHUB_TOKEN" \
+            -e HOMEBREW_TAP_TOKEN="$HOMEBREW_TAP_TOKEN" \
+            -e GPG_PRIVATE_KEY="$GPG_PRIVATE_KEY" \
+            -e TAG="${GITHUB_REF_NAME}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            --entrypoint "" \
+            docker.io/goreleaser/goreleaser:latest \
+            sh -ec '
+              apk add --no-cache gnupg >/dev/null
+              mkdir -p ~/.gnupg && chmod 700 ~/.gnupg
+              echo "pinentry-mode loopback"  >> ~/.gnupg/gpg.conf
+              echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
+              gpg-agent --daemon --allow-loopback-pinentry
+              umask 077
+              KEYFILE=$(mktemp)
+              trap '\''rm -f "$KEYFILE"'\'' EXIT
+              printf "%s\n" "$GPG_PRIVATE_KEY" > "$KEYFILE"
+              gpg --batch --import "$KEYFILE"
+              rm -f "$KEYFILE"
+
+              cp -a /src /tmp/work
+              cd /tmp/work
+              git config --global --add safe.directory /tmp/work
+              if echo "$TAG" | grep -qE "^v[0-9]+\.[0-9]+\.[0-9]+$"; then
+                goreleaser release --clean
+              else
+                goreleaser release --clean --skip=homebrew,nfpm
+              fi
+              cp -a dist/. /out/
+              chown -R "${HOST_UID}:${HOST_GID}" /out
+            '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-dist
+          path: _dist/
+          retention-days: 7
+
+  publish-r2:
+    name: Publish Binaries & Manifests to R2
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release]
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-dist
+          path: dist/
+      - name: Upload archives, packages, manifests, and GPG key to Cloudflare R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v nexus-python-pip-cache:/root/.cache/pip \
+            -e PIP_CACHE_DIR=/root/.cache/pip \
+            -e R2_ENDPOINT="$R2_ENDPOINT" \
+            -e AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+            -e AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+            -e AWS_DEFAULT_REGION=auto \
+            -e TAG="${GITHUB_REF_NAME}" \
+            docker.io/library/python:3.12.16-slim \
+            bash -ec '
+              cp -a /src /tmp/work
+              cd /tmp/work
+              pip install --quiet awscli
+              VERSION="${TAG#v}"
+              if echo "$TAG" | grep -qE "^v[0-9]+\.[0-9]+\.[0-9]+$"; then
+                CHANNEL="stable"
+              elif echo "$TAG" | grep -q "\-beta\."; then
+                CHANNEL="beta"
+              else
+                CHANNEL="dev"
+              fi
+              echo "==> channel=$CHANNEL version=$VERSION"
+              aws s3 cp dist/ "s3://get-westyx-cloud/cli/${VERSION}/" \
+                --endpoint-url "$R2_ENDPOINT" \
+                --recursive \
+                --exclude "*" \
+                --include "westyx-*.tar.gz" \
+                --include "westyx-cli_*.deb" \
+                --include "westyx-cli_*.rpm" \
+                --include "westyx-*.zip" \
+                --include "westyx_*_checksums.txt" \
+                --include "westyx_*_checksums.txt.sig"
+              python3 scripts/generate-manifest.py \
+                --version "$VERSION" \
+                --checksums "dist/westyx_${VERSION}_checksums.txt" \
+                --base-url "https://get.westyx.dev/cli/${VERSION}" \
+                --output "dist/manifest.json"
+              aws s3 cp dist/manifest.json "s3://get-westyx-cloud/cli/${VERSION}/manifest.json" \
+                --endpoint-url "$R2_ENDPOINT" --content-type "application/json"
+              aws s3 cp dist/manifest.json.sha256 "s3://get-westyx-cloud/cli/${VERSION}/manifest.json.sha256" \
+                --endpoint-url "$R2_ENDPOINT" --content-type "text/plain"
+              if [ "$CHANNEL" = "stable" ]; then
+                aws s3 cp dist/manifest.json "s3://get-westyx-cloud/cli/manifest.json" \
+                  --endpoint-url "$R2_ENDPOINT" --content-type "application/json"
+                aws s3 cp dist/manifest.json.sha256 "s3://get-westyx-cloud/cli/manifest.json.sha256" \
+                  --endpoint-url "$R2_ENDPOINT" --content-type "text/plain"
+                echo "==> cli/manifest.json updated (stable)"
+              else
+                aws s3 cp dist/manifest.json "s3://get-westyx-cloud/cli/channels/${CHANNEL}/manifest.json" \
+                  --endpoint-url "$R2_ENDPOINT" --content-type "application/json"
+                aws s3 cp dist/manifest.json.sha256 "s3://get-westyx-cloud/cli/channels/${CHANNEL}/manifest.json.sha256" \
+                  --endpoint-url "$R2_ENDPOINT" --content-type "text/plain"
+                echo "==> cli/channels/${CHANNEL}/manifest.json updated"
+              fi
+              aws s3 cp westyx.gpg "s3://get-westyx-cloud/cli/westyx.gpg" \
+                --endpoint-url "$R2_ENDPOINT" --content-type "text/plain"
+            '
+
+  notify-nexus-release:
+    name: Notify Nexus Catalog
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [publish-r2]
+    runs-on: [self-hosted, build]
+    continue-on-error: true
+    steps:
+      - name: Report release to Nexus dev and prod catalogs
+        env:
+          NEXUS_DEV_SDK_RELEASE_TOKEN: ${{ secrets.NEXUS_DEV_SDK_RELEASE_TOKEN }}
+          NEXUS_PROD_SDK_RELEASE_TOKEN: ${{ secrets.NEXUS_PROD_SDK_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          RELEASE_URL="https://github.com/westyxdev/nexus-cli/releases/tag/${GITHUB_REF_NAME}"
+          PAYLOAD=$(printf '{"version":"%s","release_url":"%s"}' "$VERSION" "$RELEASE_URL")
+          notify() {
+            ENV_NAME="$1"
+            BASE_URL="$2"
+            TOKEN="$3"
+            if [ -z "$TOKEN" ]; then
+              echo "Skipping ${ENV_NAME}: token not configured"
+              return 0
+            fi
+            echo "Reporting cli ${VERSION} to ${ENV_NAME} (${BASE_URL})..."
+            curl -fsS --max-time 15 -X POST "${BASE_URL}/v1/internal/sdk-versions/cli" \
+              -H "Authorization: Bearer ${TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD"
+            echo ""
+          }
+          notify "dev"  "https://api.westyx.cloud" "${NEXUS_DEV_SDK_RELEASE_TOKEN:-}" || true
+          notify "prod" "https://api.westyx.dev"   "${NEXUS_PROD_SDK_RELEASE_TOKEN:-}" || true
