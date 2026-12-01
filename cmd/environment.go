@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -13,7 +14,10 @@ import (
 	"github.com/westyxdev/nexus-cli/internal/projectconfig"
 )
 
-const environmentHeader = "NAME\tACTIVE"
+const (
+	environmentHeader         = "NAME\tACTIVE"
+	environmentDetailedHeader = "SLUG\tNAME\tLEVEL\tCLASS\tACTIVE"
+)
 
 // EnvironmentAPI is the read seam environment list/set depend on.
 type EnvironmentAPI interface {
@@ -27,7 +31,7 @@ var environmentCmd = &cobra.Command{
 
 var environmentListCmd = &cobra.Command{
 	Use:   "list",
-	Short: "List environments allowed for the active project's tier",
+	Short: "List environments configured for the active project",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		env, err := newEnv(cmd)
 		if err != nil {
@@ -37,12 +41,24 @@ var environmentListCmd = &cobra.Command{
 	},
 }
 
-// RunEnvironmentList prints the project's tier (table format only - a
-// preface line would break json/plain parsing) and its allowed environments,
-// marking whichever one is currently active - from any resolution tier, not
-// only a persisted default, since the point of this command is showing the
-// full picture (see noticeIfDefaultEnvironment for the narrower "only warn
-// about a persisted default" case other commands use).
+func formatEnvironmentQuota(count, max int) string {
+	if max < 0 {
+		return fmt.Sprintf("%d/unlimited", count)
+	}
+	return fmt.Sprintf("%d/%d", count, max)
+}
+
+func printEnvironmentPreface(w io.Writer, envs api.ProjectEnvironments) {
+	fmt.Fprintf(w, "TIER: %s\n", envs.Tier)
+	if envs.MaxEnvironments != 0 {
+		fmt.Fprintf(w, "ENVIRONMENTS: %s\n", formatEnvironmentQuota(len(envs.Environments), envs.MaxEnvironments))
+	}
+	fmt.Fprintln(w)
+}
+
+// RunEnvironmentList prints the project's tier and quota (table format only -
+// preface lines would break json/plain parsing) and its environments, marking
+// whichever one is currently active from any resolution tier.
 func RunEnvironmentList(ctx context.Context, env *Env, eapi EnvironmentAPI) error {
 	if env.ProjectID == "" {
 		return clierror.ErrUsage(errNoActiveProject)
@@ -52,7 +68,19 @@ func RunEnvironmentList(ctx context.Context, env *Env, eapi EnvironmentAPI) erro
 		return err
 	}
 	if env.Format == "table" {
-		fmt.Fprintf(env.Out, "TIER: %s\n\n", envs.Tier)
+		printEnvironmentPreface(env.Out, envs)
+	}
+	if len(envs.Environments) > 0 {
+		rows := output.WrapProjectEnvironments(envs.Tier, envs.Environments, envs.AllowedEnvironments)
+		if len(rows) == 0 && env.Format == "table" {
+			fmt.Fprintln(env.Out, "No environments configured for this project.")
+			return nil
+		}
+		return output.Print(env.Out, environmentDetailedHeader, rows, env.Format, env.Environment)
+	}
+	if len(envs.AllowedEnvironments) == 0 && env.Format == "table" {
+		fmt.Fprintln(env.Out, "No environments configured for this project.")
+		return nil
 	}
 	return output.Print(env.Out, environmentHeader, output.WrapEnvironments(envs.Tier, envs.AllowedEnvironments), env.Format, env.Environment)
 }
@@ -90,8 +118,8 @@ func RunEnvironmentSet(ctx context.Context, env *Env, eapi EnvironmentAPI, name 
 		}
 		if !slices.Contains(envs.AllowedEnvironments, name) {
 			return clierror.ErrUsage(fmt.Sprintf(
-				"%q is not an allowed environment for this project's tier (%s) - run 'westyx environment list' to see options",
-				name, envs.Tier))
+				"%q is not an enabled environment in this project - run 'westyx environment list' to see options",
+				name))
 		}
 	}
 	persisted := name
