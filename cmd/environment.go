@@ -22,6 +22,7 @@ const (
 
 	minEnvironmentLevel = 1
 	maxEnvironmentLevel = 5
+	flagImportSource    = "import-source"
 )
 
 var envSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
@@ -217,7 +218,7 @@ Levels (1..5):
 		name, _ := cmd.Flags().GetString("name")
 		class, _ := cmd.Flags().GetString("class")
 		level, _ := cmd.Flags().GetInt("level")
-		importSource, _ := cmd.Flags().GetBool("import-source")
+		importSource, _ := cmd.Flags().GetBool(flagImportSource)
 		return RunEnvironmentCreate(cmd.Context(), env, env.Client, api.CreateEnvironmentRequest{
 			Slug:           args[0],
 			DisplayName:    name,
@@ -285,8 +286,8 @@ var environmentUpdateCmd = &cobra.Command{
 			v, _ := cmd.Flags().GetInt("level")
 			req.Level = &v
 		}
-		if cmd.Flags().Changed("import-source") {
-			v, _ := cmd.Flags().GetBool("import-source")
+		if cmd.Flags().Changed(flagImportSource) {
+			v, _ := cmd.Flags().GetBool(flagImportSource)
 			req.IsImportSource = &v
 		}
 		req.Confirm, _ = cmd.Flags().GetString("confirm")
@@ -499,12 +500,12 @@ func init() {
 	environmentCreateCmd.Flags().String("name", "", "Display name (defaults to slug)")
 	environmentCreateCmd.Flags().String("class", "", `Environment class: "non_prod" or "prod_grade" (required)`)
 	environmentCreateCmd.Flags().Int("level", 0, "Priority level 1..5 (Level 1 = production / highest priority; promotions flow 5 -> 1) (required)")
-	environmentCreateCmd.Flags().Bool("import-source", false, "Mark as default import source for personal developer environments (non_prod only)")
+	environmentCreateCmd.Flags().Bool(flagImportSource, false, "Mark as default import source for personal developer environments (non_prod only)")
 
 	environmentUpdateCmd.Flags().String("name", "", "New display name")
 	environmentUpdateCmd.Flags().String("class", "", `New environment class: "non_prod" or "prod_grade"`)
 	environmentUpdateCmd.Flags().Int("level", 0, "New priority level 1..5 (Level 1 = production / highest priority)")
-	environmentUpdateCmd.Flags().Bool("import-source", false, "Set or clear personal-environment import source")
+	environmentUpdateCmd.Flags().Bool(flagImportSource, false, "Set or clear personal-environment import source")
 	environmentUpdateCmd.Flags().String("confirm", "", "Repeat environment slug to confirm class change")
 
 	environmentDeleteCmd.Flags().BoolP("yes", "y", false, "Skip confirmation prompt")

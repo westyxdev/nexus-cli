@@ -91,10 +91,15 @@ var projectSetCmd = &cobra.Command{
 	},
 }
 
+const (
+	usageOverrideTenant = "Override tenant"
+	errNoActiveTenant   = "no active tenant - run 'westyx tenant set <name>' or pass --tenant"
+)
+
 func init() {
-	projectListCmd.Flags().String("tenant", "", "Override tenant")
-	projectSetCmd.Flags().String("tenant", "", "Override tenant")
-	projectCreateCmd.Flags().String("tenant", "", "Override tenant")
+	projectListCmd.Flags().String("tenant", "", usageOverrideTenant)
+	projectSetCmd.Flags().String("tenant", "", usageOverrideTenant)
+	projectCreateCmd.Flags().String("tenant", "", usageOverrideTenant)
 	projectCreateCmd.Flags().String("tier", "", "Project tier (optional; server default if omitted)")
 	projectCreateCmd.Flags().Bool("no-default-envs", false, "Create project with 0 environments instead of default develop (Level 4) and prod (Level 1)")
 	projectCmd.AddCommand(projectListCmd, projectCreateCmd, projectSetCmd)
@@ -104,7 +109,7 @@ func init() {
 // RunProjectList is the testable entry point for westyx project list.
 func RunProjectList(ctx context.Context, env *Env) error {
 	if env.TenantID == "" {
-		return clierror.ErrUsage("no active tenant - run 'westyx tenant set <name>' or pass --tenant")
+		return clierror.ErrUsage(errNoActiveTenant)
 	}
 
 	projects, err := env.Client.GetProjects(ctx, env.TenantID)
@@ -118,7 +123,7 @@ func RunProjectList(ctx context.Context, env *Env) error {
 // RunProjectCreate is the testable entry point for westyx project create.
 func RunProjectCreate(ctx context.Context, env *Env, req api.CreateProjectRequest) error {
 	if env.TenantID == "" {
-		return clierror.ErrUsage("no active tenant - run 'westyx tenant set <name>' or pass --tenant")
+		return clierror.ErrUsage(errNoActiveTenant)
 	}
 	if err := validateServiceFormat(env.Format); err != nil {
 		return err
@@ -149,7 +154,7 @@ func RunProjectCreate(ctx context.Context, env *Env, req api.CreateProjectReques
 // newTenantRef, when non-nil, triggers an atomic tenant + project update.
 func RunProjectSet(ctx context.Context, env *Env, projectArg string, newTenantRef *config.NamedRef) error {
 	if env.TenantID == "" {
-		return clierror.ErrUsage("no active tenant - run 'westyx tenant set <name>' or pass --tenant")
+		return clierror.ErrUsage(errNoActiveTenant)
 	}
 
 	projects, err := env.Client.GetProjects(ctx, env.TenantID)
