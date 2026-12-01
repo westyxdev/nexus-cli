@@ -46,30 +46,53 @@ flag "ENABLE_BETA" {
 }
 `
 
+func writeReadOnlyForbidden(w http.ResponseWriter, forbidWrites bool) bool {
+	if !forbidWrites {
+		return false
+	}
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write([]byte(`{"error":"env_access_read_only"}`))
+	return true
+}
+
 func newSharedPushServer(t *testing.T, envs []api.ProjectEnvironment, existingServices []api.Service, existingResources map[string][]api.Resource, forbidWrites bool) (*httptest.Server, *[]string, *string) {
 	t.Helper()
 	var writes []string
 	var lastTenantHeader string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h := r.Header.Get("X-Nexus-Tenant-ID"); h != "" {
-			lastTenantHeader = h
+
+	if existingServices == nil {
+		existingServices = []api.Service{}
+	}
+	getResources := func(w http.ResponseWriter, r *http.Request) {
+		items := existingResources[r.URL.Path]
+		if items == nil {
+			items = []api.Resource{}
 		}
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/projects/"+testProjectUUID+"/environments":
+		_ = json.NewEncoder(w).Encode(items)
+	}
+	recordWrite := func(label string, status int, checkForbidden bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			if checkForbidden && writeReadOnlyForbidden(w, forbidWrites) {
+				return
+			}
+			writes = append(writes, label)
+			w.WriteHeader(status)
+		}
+	}
+
+	routes := map[string]http.HandlerFunc{
+		"GET /v1/admin/projects/" + testProjectUUID + "/environments": func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(api.ProjectEnvironments{
 				ProjectID:    testProjectUUID,
 				Tier:         "s",
 				Environments: envs,
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/services":
-			if existingServices == nil {
-				existingServices = []api.Service{}
-			}
+		},
+		"GET /v1/admin/services": func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(existingServices)
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/services":
-			if forbidWrites {
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"error":"env_access_read_only"}`))
+		},
+		"POST /v1/admin/services": func(w http.ResponseWriter, r *http.Request) {
+			if writeReadOnlyForbidden(w, forbidWrites) {
 				return
 			}
 			var body api.NewServiceRequest
@@ -77,41 +100,27 @@ func newSharedPushServer(t *testing.T, envs []api.ProjectEnvironment, existingSe
 			writes = append(writes, "POST service:"+body.Name+"@"+body.Env)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(api.ServiceCreated{ID: "svc-created-1", Name: body.Name, Env: body.Env})
-		case r.Method == http.MethodGet && (r.URL.Path == "/v1/admin/services/svc-1/secrets" || r.URL.Path == "/v1/admin/services/svc-1/configs" || r.URL.Path == "/v1/admin/services/svc-1/flags"):
-			items := existingResources[r.URL.Path]
-			if items == nil {
-				items = []api.Resource{}
-			}
-			_ = json.NewEncoder(w).Encode(items)
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/services/svc-1/secrets":
-			if forbidWrites {
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"error":"env_access_read_only"}`))
-				return
-			}
-			writes = append(writes, "POST secret")
-			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/services/svc-1/configs":
-			if forbidWrites {
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"error":"env_access_read_only"}`))
-				return
-			}
-			writes = append(writes, "POST config")
-			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodPatch && r.URL.Path == "/v1/admin/services/svc-1/configs/APP_PORT":
-			writes = append(writes, "PATCH config:APP_PORT")
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/services/svc-1/flags":
-			writes = append(writes, "POST flag")
-			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodPatch && r.URL.Path == "/v1/admin/services/svc-1/flags/ENABLE_BETA":
-			writes = append(writes, "PATCH flag:ENABLE_BETA")
-			w.WriteHeader(http.StatusOK)
-		default:
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
+		},
+		"GET /v1/admin/services/svc-1/secrets":             getResources,
+		"GET /v1/admin/services/svc-1/configs":             getResources,
+		"GET /v1/admin/services/svc-1/flags":               getResources,
+		"POST /v1/admin/services/svc-1/secrets":            recordWrite("POST secret", http.StatusCreated, true),
+		"POST /v1/admin/services/svc-1/configs":            recordWrite("POST config", http.StatusCreated, true),
+		"PATCH /v1/admin/services/svc-1/configs/APP_PORT":  recordWrite("PATCH config:APP_PORT", http.StatusOK, false),
+		"POST /v1/admin/services/svc-1/flags":              recordWrite("POST flag", http.StatusCreated, false),
+		"PATCH /v1/admin/services/svc-1/flags/ENABLE_BETA": recordWrite("PATCH flag:ENABLE_BETA", http.StatusOK, false),
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := r.Header.Get("X-Nexus-Tenant-ID"); h != "" {
+			lastTenantHeader = h
 		}
+		if h, ok := routes[r.Method+" "+r.URL.Path]; ok {
+			h(w, r)
+			return
+		}
+		t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &writes, &lastTenantHeader

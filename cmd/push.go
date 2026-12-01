@@ -225,25 +225,33 @@ func resolveSharedNonProdEnv(ctx context.Context, client *api.Client, projectID,
 	}
 
 	if requestedSlug != "" {
-		for _, e := range pe.Environments {
-			if e.Slug == requestedSlug {
-				if !e.Enabled {
-					return api.ProjectEnvironment{}, clierror.ErrUsage(
-						fmt.Sprintf("environment %q is disabled and cannot be pushed to", requestedSlug))
-				}
-				if !isNonProdEnv(e) {
-					return api.ProjectEnvironment{}, clierror.ErrUsage(
-						fmt.Sprintf("environment %q is not a non_prod environment (env_class=%q); 'westyx push' only targets shared non_prod environments - use environment promotion instead", requestedSlug, e.EnvClass))
-				}
-				return e, nil
-			}
-		}
-		return api.ProjectEnvironment{}, clierror.ErrUsage(
-			fmt.Sprintf("environment %q not found in project (run 'westyx env list' to see available environments)", requestedSlug))
+		return findExplicitNonProdEnv(pe.Environments, requestedSlug)
 	}
+	return selectDefaultNonProdEnv(pe.Environments)
+}
 
+func findExplicitNonProdEnv(envs []api.ProjectEnvironment, slug string) (api.ProjectEnvironment, error) {
+	for _, e := range envs {
+		if e.Slug != slug {
+			continue
+		}
+		if !e.Enabled {
+			return api.ProjectEnvironment{}, clierror.ErrUsage(
+				fmt.Sprintf("environment %q is disabled and cannot be pushed to", slug))
+		}
+		if !isNonProdEnv(e) {
+			return api.ProjectEnvironment{}, clierror.ErrUsage(
+				fmt.Sprintf("environment %q is not a non_prod environment (env_class=%q); 'westyx push' only targets shared non_prod environments - use environment promotion instead", slug, e.EnvClass))
+		}
+		return e, nil
+	}
+	return api.ProjectEnvironment{}, clierror.ErrUsage(
+		fmt.Sprintf("environment %q not found in project (run 'westyx env list' to see available environments)", slug))
+}
+
+func selectDefaultNonProdEnv(envs []api.ProjectEnvironment) (api.ProjectEnvironment, error) {
 	var candidates []api.ProjectEnvironment
-	for _, e := range pe.Environments {
+	for _, e := range envs {
 		if !e.Enabled || !isNonProdEnv(e) {
 			continue
 		}
@@ -401,41 +409,52 @@ func applyOneSharedResource(
 
 	switch res.Kind {
 	case wxfile.Secret:
-		if err := client.CreateSecret(ctx, svcID, res.Key, res.Value); err != nil {
-			return pushResult{statusFailed, formatSharedPermissionError(err, targetEnv).Error()}
-		}
-		if exists {
-			return pushResult{statusUpdated, ""}
-		}
-		return pushResult{statusCreated, ""}
+		return applySharedSecret(ctx, client, svcID, res, exists, targetEnv)
 	case wxfile.Config:
-		if exists {
-			if err := client.UpdateConfig(ctx, svcID, res.Key, res.Value); err != nil {
-				return pushResult{statusFailed, formatSharedPermissionError(err, targetEnv).Error()}
-			}
-			return pushResult{statusUpdated, ""}
-		}
-		if err := client.CreateConfig(ctx, svcID, res.Key, res.Value); err != nil {
-			var ce *api.ErrConflict
-			if errors.As(err, &ce) && !opts.Overwrite {
-				return pushResult{statusSkipped, "(exists - pass --overwrite to update)"}
-			}
-			return pushResult{statusFailed, formatSharedPermissionError(err, targetEnv).Error()}
-		}
-		return pushResult{statusCreated, ""}
+		return applySharedConfig(ctx, client, svcID, res, exists, targetEnv, opts.Overwrite)
 	case wxfile.Flag:
-		enabled := res.Value == "true"
-		wasCreated, err := client.UpsertFlag(ctx, svcID, res.Key, enabled)
-		if err != nil {
-			return pushResult{statusFailed, formatSharedPermissionError(err, targetEnv).Error()}
-		}
-		if wasCreated {
-			return pushResult{statusCreated, ""}
-		}
-		return pushResult{statusUpdated, ""}
+		return applySharedFlag(ctx, client, svcID, res, targetEnv)
 	default:
 		return pushResult{statusFailed, "unknown resource kind"}
 	}
+}
+
+func applySharedSecret(ctx context.Context, client *api.Client, svcID string, res wxfile.Resource, exists bool, targetEnv string) pushResult {
+	if err := client.CreateSecret(ctx, svcID, res.Key, res.Value); err != nil {
+		return pushResult{statusFailed, formatSharedPermissionError(err, targetEnv).Error()}
+	}
+	if exists {
+		return pushResult{statusUpdated, ""}
+	}
+	return pushResult{statusCreated, ""}
+}
+
+func applySharedConfig(ctx context.Context, client *api.Client, svcID string, res wxfile.Resource, exists bool, targetEnv string, overwrite bool) pushResult {
+	if exists {
+		if err := client.UpdateConfig(ctx, svcID, res.Key, res.Value); err != nil {
+			return pushResult{statusFailed, formatSharedPermissionError(err, targetEnv).Error()}
+		}
+		return pushResult{statusUpdated, ""}
+	}
+	if err := client.CreateConfig(ctx, svcID, res.Key, res.Value); err != nil {
+		var ce *api.ErrConflict
+		if errors.As(err, &ce) && !overwrite {
+			return pushResult{statusSkipped, "(exists - pass --overwrite to update)"}
+		}
+		return pushResult{statusFailed, formatSharedPermissionError(err, targetEnv).Error()}
+	}
+	return pushResult{statusCreated, ""}
+}
+
+func applySharedFlag(ctx context.Context, client *api.Client, svcID string, res wxfile.Resource, targetEnv string) pushResult {
+	wasCreated, err := client.UpsertFlag(ctx, svcID, res.Key, res.Value == "true")
+	if err != nil {
+		return pushResult{statusFailed, formatSharedPermissionError(err, targetEnv).Error()}
+	}
+	if wasCreated {
+		return pushResult{statusCreated, ""}
+	}
+	return pushResult{statusUpdated, ""}
 }
 
 func printSharedResourceLine(out interface{ Write([]byte) (int, error) }, status pushStatus, dryRun bool, kind wxfile.ResourceType, key, note string) {
