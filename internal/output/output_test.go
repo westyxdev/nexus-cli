@@ -367,8 +367,8 @@ func TestEnvironments_PlainOneNamePerLine(t *testing.T) {
 
 func projectEnvironments() []api.ProjectEnvironment {
 	return []api.ProjectEnvironment{
-		{Slug: "qa-1", DisplayName: "QA Cluster 1", EnvClass: "qa", Sensitivity: "non_prod", Level: 2, Enabled: true},
-		{Slug: "prod-eu", DisplayName: "", EnvClass: "prod", Sensitivity: "prod_grade", Level: 4, Enabled: true},
+		{Slug: "qa-1", DisplayName: "QA Cluster 1", EnvClass: "non_prod", Sensitivity: "non_prod", Level: 4, Enabled: true},
+		{Slug: "prod-eu", DisplayName: "", EnvClass: "prod_grade", Sensitivity: "prod_grade", Level: 1, Enabled: true},
 	}
 }
 
@@ -387,10 +387,10 @@ func TestProjectEnvironments_TableShowsSlugNameLevelClassActive(t *testing.T) {
 			t.Errorf("header missing %q: %q", col, lines[0])
 		}
 	}
-	if !strings.Contains(lines[1], "qa-1") || !strings.Contains(lines[1], "QA Cluster 1") || !strings.Contains(lines[1], "qa") || strings.Contains(lines[1], "*") {
+	if !strings.Contains(lines[1], "qa-1") || !strings.Contains(lines[1], "QA Cluster 1") || !strings.Contains(lines[1], "non_prod") || strings.Contains(lines[1], "*") {
 		t.Errorf("unexpected row 1: %q", lines[1])
 	}
-	if !strings.Contains(lines[2], "prod-eu") || !strings.Contains(lines[2], "-") || !strings.Contains(lines[2], "prod") || !strings.Contains(lines[2], "*") {
+	if !strings.Contains(lines[2], "prod-eu") || !strings.Contains(lines[2], "-") || !strings.Contains(lines[2], "prod_grade") || !strings.Contains(lines[2], "*") {
 		t.Errorf("unexpected row 2: %q", lines[2])
 	}
 }
@@ -408,7 +408,7 @@ func TestProjectEnvironments_JSONPreservesNameTierAndMetadata(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("len = %d, want 2", len(got))
 	}
-	if got[0].Name != "qa-1" || got[0].Slug != "qa-1" || got[0].Tier != "xl" || got[0].Level != 2 || got[0].EnvClass != "qa" {
+	if got[0].Name != "qa-1" || got[0].Slug != "qa-1" || got[0].Tier != "xl" || got[0].Level != 4 || got[0].EnvClass != "non_prod" {
 		t.Errorf("got[0] = %+v", got[0])
 	}
 	if got[1].Name != "prod-eu" || got[1].Sensitivity != "prod_grade" || !got[1].Enabled {
@@ -436,8 +436,8 @@ func TestProjectEnvironments_PlainOneSlugPerLine(t *testing.T) {
 
 func TestProjectEnvironments_FiltersDisabledAndAppendsPersonal(t *testing.T) {
 	envs := []api.ProjectEnvironment{
-		{Slug: "qa-1", DisplayName: "QA\t1\nInjected\x1b[31m", EnvClass: "qa", Sensitivity: "non_prod", Level: 2, Enabled: true},
-		{Slug: "staging", DisplayName: "Staging", EnvClass: "staging", Sensitivity: "prod_grade", Level: 3, Enabled: false},
+		{Slug: "qa-1", DisplayName: "QA\t1\nInjected\x1b[31m", EnvClass: "non_prod", Sensitivity: "non_prod", Level: 4, Enabled: true},
+		{Slug: "staging", DisplayName: "Staging", EnvClass: "prod_grade", Sensitivity: "prod_grade", Level: 2, Enabled: false},
 	}
 	rows := output.WrapProjectEnvironments("m", envs, []string{"qa-1", "dev-alice"})
 	if len(rows) != 2 {

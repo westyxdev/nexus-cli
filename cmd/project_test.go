@@ -361,3 +361,72 @@ func TestProjectSet_NilInSkipsPromptEvenWithWestYXConfig(t *testing.T) {
 		t.Errorf(".westyx/config was modified in non-interactive mode:\n%s", string(got))
 	}
 }
+
+// --- project create ---
+
+func TestProjectCreate_DefaultAndNoDefaultEnvs(t *testing.T) {
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/projects" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body) //nolint:errcheck
+		bodies = append(bodies, body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			"id":   "proj-new-1",
+			"name": body["name"],
+			"tier": "s",
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	client := api.NewClient(srv.URL, srv.Client())
+
+	t.Run("default omits create_default_environments", func(t *testing.T) {
+		var out bytes.Buffer
+		env := &cmd.Env{Client: client, TenantID: "t-1", Format: "table", Out: &out}
+		err := cmd.RunProjectCreate(context.Background(), env, api.CreateProjectRequest{Name: "payments", Tier: "s"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out.String(), "✓ Project created: payments (proj-new-1)") {
+			t.Errorf("unexpected output: %q", out.String())
+		}
+		if _, exists := bodies[0]["create_default_environments"]; exists {
+			t.Errorf("expected create_default_environments omitted by default, got: %v", bodies[0])
+		}
+	})
+
+	t.Run("no-default-envs sends create_default_environments=false", func(t *testing.T) {
+		var out bytes.Buffer
+		env := &cmd.Env{Client: client, TenantID: "t-1", Format: "json", Out: &out}
+		f := false
+		err := cmd.RunProjectCreate(context.Background(), env, api.CreateProjectRequest{
+			Name:                      "empty-proj",
+			CreateDefaultEnvironments: &f,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, ok := bodies[1]["create_default_environments"].(bool); !ok || got {
+			t.Errorf("expected create_default_environments=false, got: %v", bodies[1])
+		}
+		if !strings.Contains(out.String(), `"name":"empty-proj"`) {
+			t.Errorf("unexpected json output: %q", out.String())
+		}
+	})
+}
+
+func TestProjectCreate_NoTenantReturnsErrUsage(t *testing.T) {
+	var out bytes.Buffer
+	env := &cmd.Env{TenantID: "", Format: "table", Out: &out}
+	err := cmd.RunProjectCreate(context.Background(), env, api.CreateProjectRequest{Name: "payments"})
+	var cliErr *clierror.CLIError
+	if !errors.As(err, &cliErr) || cliErr.Code != 2 {
+		t.Errorf("expected ErrUsage (code 2), got: %v", err)
+	}
+}

@@ -287,6 +287,21 @@ func (c *Client) GetProjects(ctx context.Context, tenantID string) ([]Project, e
 	return doJSONList[Project](c, ctx, url)
 }
 
+// CreateProjectRequest is the body for POST /v1/admin/projects.
+// When CreateDefaultEnvironments is nil or true, the server seeds default
+// environments (develop at Level 4 and prod at Level 1); false creates 0.
+type CreateProjectRequest struct {
+	TenantID                  string `json:"tenant_id,omitempty"`
+	Name                      string `json:"name"`
+	Tier                      string `json:"tier,omitempty"`
+	CreateDefaultEnvironments *bool  `json:"create_default_environments,omitempty"`
+}
+
+// CreateProject creates a new project in the active tenant.
+func (c *Client) CreateProject(ctx context.Context, req CreateProjectRequest) (Project, error) {
+	return doJSON[Project](c, ctx, http.MethodPost, c.base+"/v1/admin/projects", req, http.StatusCreated)
+}
+
 // ErrConflict is returned when a resource already exists (HTTP 409).
 type ErrConflict struct {
 	Key string
