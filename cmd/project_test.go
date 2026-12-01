@@ -364,8 +364,8 @@ func TestProjectSet_NilInSkipsPromptEvenWithWestYXConfig(t *testing.T) {
 
 // --- project create ---
 
-func TestProjectCreate_DefaultAndNoDefaultEnvs(t *testing.T) {
-	var bodies []map[string]any
+func newProjectCreateTestServer(t *testing.T, bodies *[]map[string]any) *httptest.Server {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/projects" {
 			http.NotFound(w, r)
@@ -373,7 +373,7 @@ func TestProjectCreate_DefaultAndNoDefaultEnvs(t *testing.T) {
 		}
 		var body map[string]any
 		json.NewDecoder(r.Body).Decode(&body) //nolint:errcheck
-		bodies = append(bodies, body)
+		*bodies = append(*bodies, body)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
@@ -383,6 +383,12 @@ func TestProjectCreate_DefaultAndNoDefaultEnvs(t *testing.T) {
 		})
 	}))
 	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestProjectCreate_DefaultAndNoDefaultEnvs(t *testing.T) {
+	var bodies []map[string]any
+	srv := newProjectCreateTestServer(t, &bodies)
 
 	client := api.NewClient(srv.URL, srv.Client())
 
