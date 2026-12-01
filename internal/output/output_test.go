@@ -365,6 +365,104 @@ func TestEnvironments_PlainOneNamePerLine(t *testing.T) {
 	}
 }
 
+func projectEnvironments() []api.ProjectEnvironment {
+	return []api.ProjectEnvironment{
+		{Slug: "qa-1", DisplayName: "QA Cluster 1", EnvClass: "qa", Sensitivity: "non_prod", Level: 2, Enabled: true},
+		{Slug: "prod-eu", DisplayName: "", EnvClass: "prod", Sensitivity: "prod_grade", Level: 4, Enabled: true},
+	}
+}
+
+func TestProjectEnvironments_TableShowsSlugNameLevelClassActive(t *testing.T) {
+	var b strings.Builder
+	rows := output.WrapProjectEnvironments("m", projectEnvironments(), []string{"qa-1", "prod-eu"})
+	if err := output.Print(&b, "SLUG\tNAME\tLEVEL\tCLASS\tACTIVE", rows, "table", "prod-eu"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(b.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("got %d lines, want 3:\n%s", len(lines), b.String())
+	}
+	for _, col := range []string{"SLUG", "NAME", "LEVEL", "CLASS", "ACTIVE"} {
+		if !strings.Contains(lines[0], col) {
+			t.Errorf("header missing %q: %q", col, lines[0])
+		}
+	}
+	if !strings.Contains(lines[1], "qa-1") || !strings.Contains(lines[1], "QA Cluster 1") || !strings.Contains(lines[1], "qa") || strings.Contains(lines[1], "*") {
+		t.Errorf("unexpected row 1: %q", lines[1])
+	}
+	if !strings.Contains(lines[2], "prod-eu") || !strings.Contains(lines[2], "-") || !strings.Contains(lines[2], "prod") || !strings.Contains(lines[2], "*") {
+		t.Errorf("unexpected row 2: %q", lines[2])
+	}
+}
+
+func TestProjectEnvironments_JSONPreservesNameTierAndMetadata(t *testing.T) {
+	var b strings.Builder
+	rows := output.WrapProjectEnvironments("xl", projectEnvironments(), []string{"qa-1", "prod-eu"})
+	if err := output.Print(&b, "SLUG\tNAME\tLEVEL\tCLASS\tACTIVE", rows, "json", ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var got []output.ProjectEnvironmentRow
+	if err := json.Unmarshal([]byte(b.String()), &got); err != nil {
+		t.Fatalf("invalid JSON: %v\noutput: %s", err, b.String())
+	}
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2", len(got))
+	}
+	if got[0].Name != "qa-1" || got[0].Slug != "qa-1" || got[0].Tier != "xl" || got[0].Level != 2 || got[0].EnvClass != "qa" {
+		t.Errorf("got[0] = %+v", got[0])
+	}
+	if got[1].Name != "prod-eu" || got[1].Sensitivity != "prod_grade" || !got[1].Enabled {
+		t.Errorf("got[1] = %+v", got[1])
+	}
+}
+
+func TestProjectEnvironments_PlainOneSlugPerLine(t *testing.T) {
+	var b strings.Builder
+	rows := output.WrapProjectEnvironments("m", projectEnvironments(), []string{"qa-1", "prod-eu"})
+	if err := output.Print(&b, "SLUG\tNAME\tLEVEL\tCLASS\tACTIVE", rows, "plain", ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
+	want := []string{"qa-1", "prod-eu"}
+	if len(lines) != len(want) {
+		t.Fatalf("got %d lines, want %d\noutput: %q", len(lines), len(want), b.String())
+	}
+	for i, w := range want {
+		if lines[i] != w {
+			t.Errorf("line %d: got %q, want %q", i, lines[i], w)
+		}
+	}
+}
+
+func TestProjectEnvironments_FiltersDisabledAndAppendsPersonal(t *testing.T) {
+	envs := []api.ProjectEnvironment{
+		{Slug: "qa-1", DisplayName: "QA\t1\nInjected\x1b[31m", EnvClass: "qa", Sensitivity: "non_prod", Level: 2, Enabled: true},
+		{Slug: "staging", DisplayName: "Staging", EnvClass: "staging", Sensitivity: "prod_grade", Level: 3, Enabled: false},
+	}
+	rows := output.WrapProjectEnvironments("m", envs, []string{"qa-1", "dev-alice"})
+	if len(rows) != 2 {
+		t.Fatalf("got %d rows, want 2: %+v", len(rows), rows)
+	}
+	var b strings.Builder
+	if err := output.Print(&b, "SLUG\tNAME\tLEVEL\tCLASS\tACTIVE", rows, "table", "dev-alice"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := b.String()
+	if strings.Contains(out, "staging") {
+		t.Errorf("disabled environment should not appear:\n%s", out)
+	}
+	if strings.Contains(out, "\x1b") {
+		t.Errorf("escape sequence should be sanitized in table:\n%q", out)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("newline in display name must not forge rows, got %d lines:\n%s", len(lines), out)
+	}
+	if !strings.Contains(lines[2], "dev-alice") || !strings.Contains(lines[2], "*") {
+		t.Errorf("expected personal environment dev-alice active on row 2: %q", lines[2])
+	}
+}
+
 func TestSnapshots_PlainOneIDPerLine(t *testing.T) {
 	var b strings.Builder
 	if err := output.Print(&b, "ID\tNAME\tENV\tCREATED\tAUTO-DELETE\tSERVICES", output.WrapSnapshots(snapshots()), "plain", ""); err != nil {

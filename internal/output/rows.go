@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/westyxdev/nexus-cli/internal/api"
 )
@@ -179,6 +181,88 @@ func WrapEnvironments(tier string, names []string) []EnvironmentRow {
 	rows := make([]EnvironmentRow, len(names))
 	for i, n := range names {
 		rows[i] = EnvironmentRow{Name: n, Tier: tier}
+	}
+	return rows
+}
+
+// ProjectEnvironmentRow adapts one project-scoped api.ProjectEnvironment to
+// the Row interface. Name (equal to Slug) and Tier are denormalized onto each
+// row so existing JSON consumers reading name/tier stay compatible.
+type ProjectEnvironmentRow struct {
+	Name        string `json:"name"`
+	Tier        string `json:"tier"`
+	Slug        string `json:"slug"`
+	DisplayName string `json:"display_name,omitempty"`
+	EnvClass    string `json:"env_class,omitempty"`
+	Sensitivity string `json:"sensitivity,omitempty"`
+	Level       int    `json:"level,omitempty"`
+	Enabled     bool   `json:"enabled"`
+}
+
+func sanitizeTableCell(s string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return "-"
+	}
+	return cleaned
+}
+
+func (r ProjectEnvironmentRow) RowID() string { return r.Slug }
+func (r ProjectEnvironmentRow) Plain() string { return r.Slug }
+func (r ProjectEnvironmentRow) Cells(active bool) []string {
+	marker := ""
+	if active {
+		marker = "*"
+	}
+	level := "-"
+	if r.Level > 0 {
+		level = strconv.Itoa(r.Level)
+	}
+	class := "-"
+	if r.EnvClass != "" {
+		class = r.EnvClass
+	}
+	return []string{r.Slug, sanitizeTableCell(r.DisplayName), level, class, marker}
+}
+
+// WrapProjectEnvironments wraps enabled project-scoped environments and any
+// extra allowed slugs (such as the caller's personal environment) into
+// Row-implementing view rows, denormalizing tier onto each one.
+func WrapProjectEnvironments(tier string, envs []api.ProjectEnvironment, allowed []string) []ProjectEnvironmentRow {
+	seen := make(map[string]struct{}, len(envs))
+	rows := make([]ProjectEnvironmentRow, 0, len(envs)+1)
+	for _, e := range envs {
+		seen[e.Slug] = struct{}{}
+		if !e.Enabled {
+			continue
+		}
+		rows = append(rows, ProjectEnvironmentRow{
+			Name:        e.Slug,
+			Tier:        tier,
+			Slug:        e.Slug,
+			DisplayName: e.DisplayName,
+			EnvClass:    e.EnvClass,
+			Sensitivity: e.Sensitivity,
+			Level:       e.Level,
+			Enabled:     e.Enabled,
+		})
+	}
+	for _, slug := range allowed {
+		if _, ok := seen[slug]; ok {
+			continue
+		}
+		rows = append(rows, ProjectEnvironmentRow{
+			Name:    slug,
+			Tier:    tier,
+			Slug:    slug,
+			Enabled: true,
+		})
 	}
 	return rows
 }
