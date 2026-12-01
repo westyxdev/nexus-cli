@@ -41,11 +41,11 @@ var environmentListCmd = &cobra.Command{
 	},
 }
 
-func formatEnvironmentQuota(count, max int) string {
-	if max < 0 {
+func formatEnvironmentQuota(count, limit int) string {
+	if limit < 0 {
 		return fmt.Sprintf("%d/unlimited", count)
 	}
-	return fmt.Sprintf("%d/%d", count, max)
+	return fmt.Sprintf("%d/%d", count, limit)
 }
 
 func printEnvironmentPreface(w io.Writer, envs api.ProjectEnvironments) {
