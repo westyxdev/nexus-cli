@@ -2,8 +2,10 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/westyxdev/nexus-cli/internal/api"
@@ -27,6 +29,34 @@ var projectListCmd = &cobra.Command{
 			return err
 		}
 		return RunProjectList(cmd.Context(), env)
+	},
+}
+
+var projectCreateCmd = &cobra.Command{
+	Use:   "create <name>",
+	Short: "Create a new project",
+	Long: `Create a new project in the active tenant.
+
+By default, new projects are seeded with two environments: develop (non_prod,
+Level 4) and prod (prod_grade, Level 1). Pass --no-default-envs to start with
+0 environments.`,
+	Args: exactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		tier, _ := cmd.Flags().GetString("tier")
+		noDefaultEnvs, _ := cmd.Flags().GetBool("no-default-envs")
+		req := api.CreateProjectRequest{
+			Name: args[0],
+			Tier: tier,
+		}
+		if noDefaultEnvs {
+			f := false
+			req.CreateDefaultEnvironments = &f
+		}
+		return RunProjectCreate(cmd.Context(), env, req)
 	},
 }
 
@@ -64,7 +94,10 @@ var projectSetCmd = &cobra.Command{
 func init() {
 	projectListCmd.Flags().String("tenant", "", "Override tenant")
 	projectSetCmd.Flags().String("tenant", "", "Override tenant")
-	projectCmd.AddCommand(projectListCmd, projectSetCmd)
+	projectCreateCmd.Flags().String("tenant", "", "Override tenant")
+	projectCreateCmd.Flags().String("tier", "", "Project tier (optional; server default if omitted)")
+	projectCreateCmd.Flags().Bool("no-default-envs", false, "Create project with 0 environments instead of default develop (Level 4) and prod (Level 1)")
+	projectCmd.AddCommand(projectListCmd, projectCreateCmd, projectSetCmd)
 	rootCmd.AddCommand(projectCmd)
 }
 
@@ -80,6 +113,36 @@ func RunProjectList(ctx context.Context, env *Env) error {
 	}
 
 	return output.Print(env.Out, "ID\tNAME\tTIER\tACTIVE", output.WrapProjects(projects), env.Format, env.ProjectID)
+}
+
+// RunProjectCreate is the testable entry point for westyx project create.
+func RunProjectCreate(ctx context.Context, env *Env, req api.CreateProjectRequest) error {
+	if env.TenantID == "" {
+		return clierror.ErrUsage("no active tenant - run 'westyx tenant set <name>' or pass --tenant")
+	}
+	if err := validateServiceFormat(env.Format); err != nil {
+		return err
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		return clierror.ErrUsage("project name is required")
+	}
+	req.TenantID = env.TenantID
+
+	project, err := env.Client.CreateProject(ctx, req)
+	if err != nil {
+		return fmt.Errorf("✗ %w", err)
+	}
+	if !env.Quiet {
+		if env.Format == "json" {
+			return json.NewEncoder(env.Out).Encode(project)
+		}
+		fmt.Fprintf(env.Out, "✓ Project created: %s (%s)\n", project.Name, project.ID)
+		if project.Tier != "" {
+			fmt.Fprintf(env.Out, "  Tier:  %s\n", project.Tier)
+		}
+	}
+	return nil
 }
 
 // RunProjectSet is the testable entry point for westyx project set.
