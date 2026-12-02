@@ -188,7 +188,7 @@ func readSecretSource(fromFile string, stdin io.Reader) ([]byte, string, error) 
 	if err != nil {
 		return nil, "", fmt.Errorf("read --from-file %q: %w", fromFile, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	raw, err := readLimited(f, fromFile)
 	if err != nil {
