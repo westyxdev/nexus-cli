@@ -46,6 +46,7 @@ type ResourceReader interface {
 type ResourceWriter interface {
 	CreateSecret(ctx context.Context, serviceID, key, value string) error
 	CreateSecretWithType(ctx context.Context, serviceID, key, value, secretType string) error
+	CreateSecretWithOptions(ctx context.Context, serviceID, key, value, secretType string, metadata map[string]any) error
 	CreateConfig(ctx context.Context, serviceID, key, value string) error
 	CreateConfigJSON(ctx context.Context, serviceID, key string, value json.RawMessage) error
 	UpdateConfig(ctx context.Context, serviceID, key, value string) error
@@ -65,16 +66,24 @@ type ResourceAPI interface {
 // set has no conflict.
 func setSecret(ctx context.Context, w ResourceWriter, svcID string, args ResourceSetArgs) (string, error) {
 	switch args.SecretType {
-	case "":
+	case "", "text", "file":
+	default:
+		return "", clierror.ErrUsage("secret --type must be one of: text, file")
+	}
+	if len(args.SecretMetadata) > 0 {
+		if err := w.CreateSecretWithOptions(ctx, svcID, args.Key, args.Value, args.SecretType, args.SecretMetadata); err != nil {
+			return "", err
+		}
+		return "set (new version)", nil
+	}
+	if args.SecretType == "" {
 		if err := w.CreateSecret(ctx, svcID, args.Key, args.Value); err != nil {
 			return "", err
 		}
-	case "text", "file":
+	} else {
 		if err := w.CreateSecretWithType(ctx, svcID, args.Key, args.Value, args.SecretType); err != nil {
 			return "", err
 		}
-	default:
-		return "", clierror.ErrUsage("secret --type must be one of: text, file")
 	}
 	return "set (new version)", nil
 }
@@ -148,12 +157,13 @@ func parseFlagValue(s string) (bool, error) {
 // store, the target service, and the environment ("" = every environment -
 // only meaningful for disambiguating a same-named service).
 type ResourceSetArgs struct {
-	Key         string
-	Value       string
-	Service     string
-	Environment string
-	JSON        bool
-	SecretType  string
+	Key            string
+	Value          string
+	Service        string
+	Environment    string
+	JSON           bool
+	SecretType     string
+	SecretMetadata map[string]any
 }
 
 // RunResourceSet writes a single value (blind upsert, no conflict policy - that
