@@ -19,6 +19,7 @@ type writeCall struct {
 	enabled           bool
 	isJSON            bool
 	secretType        string
+	metadata          map[string]any
 }
 
 type fakeResourceAPI struct {
@@ -68,6 +69,11 @@ func (f *fakeResourceAPI) CreateSecret(_ context.Context, svcID, key, value stri
 
 func (f *fakeResourceAPI) CreateSecretWithType(_ context.Context, svcID, key, value, secretType string) error {
 	f.secretCalls = append(f.secretCalls, writeCall{svcID: svcID, key: key, value: value, secretType: secretType})
+	return nil
+}
+
+func (f *fakeResourceAPI) CreateSecretWithOptions(_ context.Context, svcID, key, value, secretType string, metadata map[string]any) error {
+	f.secretCalls = append(f.secretCalls, writeCall{svcID: svcID, key: key, value: value, secretType: secretType, metadata: metadata})
 	return nil
 }
 

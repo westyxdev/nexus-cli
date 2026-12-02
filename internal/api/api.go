@@ -365,10 +365,18 @@ func (c *Client) CreateSecret(ctx context.Context, serviceID, key, value string)
 
 // CreateSecretWithType creates a new secret version for serviceID with an optional explicit secret type ("text" or "file").
 func (c *Client) CreateSecretWithType(ctx context.Context, serviceID, key, value, secretType string) error {
+	return c.CreateSecretWithOptions(ctx, serviceID, key, value, secretType, nil)
+}
+
+// CreateSecretWithOptions creates a new secret version with optional explicit type and metadata (e.g. filename, encoding).
+func (c *Client) CreateSecretWithOptions(ctx context.Context, serviceID, key, value, secretType string, metadata map[string]any) error {
 	url := fmt.Sprintf("%s/v1/admin/services/%s/secrets", c.base, serviceID)
 	payload := map[string]any{"key": key, "value": value}
 	if secretType != "" {
 		payload["type"] = secretType
+	}
+	if len(metadata) > 0 {
+		payload["metadata"] = metadata
 	}
 	return c.postResource(ctx, url, key, payload)
 }
