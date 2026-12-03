@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -14,7 +15,21 @@ import (
 // A non-zero exit is returned as clierror.ChildExit with the child's code; a child killed by
 // signal n exits 128+n.
 func RunScript(baseEnv, extraEnv []string, command string) error {
-	cmd := shellCommand(command)
+	return runCmd(shellCommand(command), baseEnv, extraEnv)
+}
+
+// RunArgs starts argv[0] with argv[1:] directly via exec.CommandContext without
+// invoking a shell, preserving exact argument boundaries and forwarding SIGINT/SIGTERM.
+func RunArgs(ctx context.Context, baseEnv, extraEnv, argv []string) error {
+	if len(argv) == 0 || argv[0] == "" {
+		return clierror.ErrUsage("missing command to execute")
+	}
+	// The caller's own command after `--`, executed directly without sh -c.
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
+	return runCmd(cmd, baseEnv, extraEnv)
+}
+
+func runCmd(cmd *exec.Cmd, baseEnv, extraEnv []string) error {
 	cmd.Env = make([]string, 0, len(baseEnv)+len(extraEnv))
 	cmd.Env = append(append(cmd.Env, baseEnv...), extraEnv...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr

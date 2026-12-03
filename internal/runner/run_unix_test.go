@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -64,6 +65,48 @@ func TestRunScript_ChildKilledBySignalExits128PlusN(t *testing.T) {
 	err := RunScript(nil, nil, "kill -KILL $$")
 	if code := clierror.ExitCode(err); code != 128+int(syscall.SIGKILL) {
 		t.Fatalf("exit code = %d, want %d", code, 128+int(syscall.SIGKILL))
+	}
+}
+
+func TestRunArgs_PreservesSpacesQuotesParensAndMetacharacters(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out")
+	tricky := "console.log('EP=' + process.env.WESTYX_SERVICE_ENDPOINT) $(echo injected)"
+	// Pass sh with a fixed script that writes $1 and $WESTYX_SERVICE_ENDPOINT to $2.
+	// If RunArgs joined argv into sh -c, the quotes/parens in tricky would fail with a shell syntax error.
+	argv := []string{
+		"sh", "-c", `printf '%s|%s' "$1" "$WESTYX_SERVICE_ENDPOINT" > "$2"`, "_",
+		tricky, out,
+	}
+	err := RunArgs(
+		context.Background(),
+		[]string{"WESTYX_SERVICE_ENDPOINT=from-base"},
+		[]string{"WESTYX_SERVICE_ENDPOINT=https://arcade.westyx.dev"},
+		argv,
+	)
+	if err != nil {
+		t.Fatalf("RunArgs failed: %v", err)
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("read output: %v", err)
+	}
+	want := tricky + "|https://arcade.westyx.dev"
+	if string(got) != want {
+		t.Errorf("got %q, want %q", string(got), want)
+	}
+}
+
+func TestRunArgs_EmptyArgvReturnsUsageError(t *testing.T) {
+	err := RunArgs(context.Background(), nil, nil, nil)
+	if clierror.ExitCode(err) != 2 {
+		t.Fatalf("exit code = %d, want 2 (err=%v)", clierror.ExitCode(err), err)
+	}
+}
+
+func TestRunArgs_ExitCodeIsKept(t *testing.T) {
+	err := RunArgs(context.Background(), nil, nil, []string{"sh", "-c", "exit 7"})
+	if clierror.ExitCode(err) != 7 || !clierror.IsSilent(err) {
+		t.Fatalf("RunArgs = %v (code %d, silent %v), want silent exit 7", err, clierror.ExitCode(err), clierror.IsSilent(err))
 	}
 }
 

@@ -633,3 +633,41 @@ func TestRunResourceSet_SecretTypeFlag(t *testing.T) {
 		assert.Empty(t, f.secretCalls)
 	})
 }
+
+func TestListCommands_RejectPositionalArgs(t *testing.T) {
+	cases := []struct {
+		name     string
+		cmdArgs  []string
+		wantHint string
+	}{
+		{name: "config list", cmdArgs: []string{"config", "list", "arcade-web"}, wantHint: "--service <name>"},
+		{name: "flag list", cmdArgs: []string{"flag", "list", "arcade-web"}, wantHint: "--service <name>"},
+		{name: "secret list", cmdArgs: []string{"secret", "list", "arcade-web"}, wantHint: "--service <name>"},
+		{name: "service list", cmdArgs: []string{"service", "list", "develop"}, wantHint: "--env <name>"},
+		{name: "snapshot list", cmdArgs: []string{"snapshot", "list", "develop"}, wantHint: "--env <name>"},
+		{name: "environment list", cmdArgs: []string{"environment", "list", "extra"}, wantHint: "no positional arguments"},
+		{name: "project list", cmdArgs: []string{"project", "list", "extra"}, wantHint: "no positional arguments"},
+		{name: "tenant list", cmdArgs: []string{"tenant", "list", "extra"}, wantHint: "no positional arguments"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var outBuf, errBuf bytes.Buffer
+			rootCmd.SetOut(&outBuf)
+			rootCmd.SetErr(&errBuf)
+			rootCmd.SetArgs(tc.cmdArgs)
+			t.Cleanup(func() {
+				rootCmd.SetArgs(nil)
+				rootCmd.SetOut(nil)
+				rootCmd.SetErr(nil)
+			})
+
+			err := rootCmd.Execute()
+			require.Error(t, err)
+			assertExit(t, err, 2)
+			assert.True(t, clierror.ShouldShowUsage(err), "positional arg error must show usage")
+			assert.Contains(t, err.Error(), tc.cmdArgs[2])
+			assert.Contains(t, err.Error(), tc.wantHint)
+		})
+	}
+}

@@ -390,9 +390,10 @@ func TestRunDevSetup_CreatesTheWorkspaceInAProjectDirectory(t *testing.T) {
 	assert.Equal(t, env.ProjectID, cfg.Project)
 }
 
-// Outside a project, setup writes nothing into the working directory.
+// Outside a project (in the user's home directory), setup writes nothing into the working directory.
 func TestRunDevSetup_WritesNoWorkspaceOutsideAProject(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
 	err := RunDevSetup(context.Background(), setupEnv(dir), &multiSetupAPI{services: threeServices()}, DevSetupOptions{CredsDir: t.TempDir(), OIDCToken: tok("jwt"), Service: "website-api"})
 	require.NoError(t, err)
 	_, statErr := os.Stat(filepath.Join(dir, ".westyx"))
@@ -548,7 +549,9 @@ func TestRunDevSetup_EnvFileIsGitignoredOnce(t *testing.T) {
 }
 
 func TestRunDevSetup_EnvFileNeedsAProjectDirectory(t *testing.T) {
-	err := RunDevSetup(context.Background(), setupEnv(t.TempDir()), &multiSetupAPI{services: threeServices()}, DevSetupOptions{CredsDir: t.TempDir(), OIDCToken: tok("jwt"), Service: "website-api", EnvFile: true})
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	err := RunDevSetup(context.Background(), setupEnv(dir), &multiSetupAPI{services: threeServices()}, DevSetupOptions{CredsDir: t.TempDir(), OIDCToken: tok("jwt"), Service: "website-api", EnvFile: true})
 	require.Error(t, err)
 	assertErrUsageCmd(t, err)
 }
@@ -689,4 +692,169 @@ type envSetupAPI struct {
 
 func (e *envSetupAPI) TokenExchange(_ context.Context, _, serviceID string, _ *int, _ string) (api.TokenExchangeResult, error) {
 	return api.TokenExchangeResult{Token: "session-" + serviceID, ExpiresAt: time.Now().Add(8 * time.Hour), AllowedEnvironments: e.allowed}, nil
+}
+
+// Regression test for #463: a completely empty directory (no .git, no .env, no .westyx)
+// runs dev setup --service <name> -> creates .westyx/config and .westyx/.wx -> dev run works.
+func TestRunDevSetup_EmptyDir_CreatesConfigAndRunsDevRun(t *testing.T) {
+	dir := t.TempDir()
+	credsDir := t.TempDir()
+	svc := api.Service{
+		ID:       "s-arcade",
+		Name:     "arcade-api",
+		Kind:     "backend",
+		Env:      "develop",
+		Endpoint: "https://arcade-api.westyx.dev",
+	}
+	setupAPI := &multiSetupAPI{
+		services: map[string]api.Service{"arcade-api": svc},
+		listed:   []api.Service{svc},
+		resources: map[string][]api.Resource{
+			"s-arcade": {{Kind: "config", Key: "APP_MODE", Value: "arcade"}},
+		},
+	}
+
+	env := setupEnv(dir)
+	env.Environment = "develop"
+	require.NoError(t, RunDevSetup(context.Background(), env, setupAPI, DevSetupOptions{
+		CredsDir:  credsDir,
+		OIDCToken: tok("jwt"),
+		Service:   "arcade-api",
+	}))
+
+	cfg, err := projectconfig.Parse(filepath.Join(dir, ".westyx", "config"))
+	require.NoError(t, err)
+	assert.Equal(t, "t-1", cfg.Tenant)
+	assert.Equal(t, "p-1", cfg.Project)
+	assert.Equal(t, "develop", cfg.Environment)
+	assert.Equal(t, "arcade-api", cfg.Service)
+
+	_, err = os.Stat(filepath.Join(dir, ".westyx", ".wx"))
+	require.NoError(t, err, "dev setup should pull .westyx/.wx")
+
+	// Now dev run in the same directory finds .westyx/config and runs both with and without --service.
+	runAPI := &fakeRunAPI{
+		services:  map[string]api.Service{"arcade-api": svc},
+		resources: setupAPI.resources,
+	}
+	for _, serviceFlag := range []string{"arcade-api", ""} {
+		t.Run("serviceFlag="+serviceFlag, func(t *testing.T) {
+			runEnv := devRunEnv(t, dir)
+			runEnv.TenantID = "t-1"
+			runEnv.ProjectID = "p-1"
+			runEnv.Environment = "develop"
+			runEnv.CredsDir = credsDir
+			runEnv.Service = serviceFlag
+
+			var gotArgv []string
+			var gotExtra []string
+			err := RunDevRunArgs(context.Background(), runEnv, runAPI, "", []string{"echo", "hello world"}, "", DevRunExec{
+				RunArgs: func(_ context.Context, _, extra, argv []string) error {
+					gotExtra = extra
+					gotArgv = argv
+					return nil
+				},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"echo", "hello world"}, gotArgv)
+			assert.Contains(t, gotExtra, "APP_MODE=arcade")
+			assert.Contains(t, gotExtra, "WESTYX_SERVICE_ENDPOINT=https://arcade-api.westyx.dev")
+		})
+	}
+}
+
+func TestRunDevSetup_EmptyDir_BareSetupUsesSingleService(t *testing.T) {
+	dir := t.TempDir()
+	credsDir := t.TempDir()
+	svc := api.Service{
+		ID:       "s-only",
+		Name:     "solo-api",
+		Kind:     "backend",
+		Env:      "develop",
+		Endpoint: "https://solo-api.westyx.dev",
+	}
+	fake := &multiSetupAPI{
+		services: map[string]api.Service{"solo-api": svc},
+		listed:   []api.Service{{ID: "u-1", Name: "shared", IsUmbrella: true}, svc},
+	}
+
+	env := setupEnv(dir)
+	env.Environment = "develop"
+	require.NoError(t, RunDevSetup(context.Background(), env, fake, DevSetupOptions{
+		CredsDir:  credsDir,
+		OIDCToken: tok("jwt"),
+	}))
+
+	cfg, err := projectconfig.Parse(filepath.Join(dir, ".westyx", "config"))
+	require.NoError(t, err)
+	assert.Equal(t, "solo-api", cfg.Service)
+	assert.Equal(t, []string{"s-only"}, fake.exchanged)
+}
+
+func TestRunDevSetup_UpdatesExistingConfigPreservingScripts(t *testing.T) {
+	dir := projectWithScripts(t)
+	env := setupEnv(dir)
+	env.Environment = "develop"
+	env.EnvironmentSource = envSourceGlobal
+
+	require.NoError(t, RunDevSetup(context.Background(), env, &multiSetupAPI{services: threeServices()}, DevSetupOptions{
+		CredsDir:  t.TempDir(),
+		OIDCToken: tok("jwt"),
+		Service:   "website-api",
+	}))
+
+	cfg, err := projectconfig.Parse(filepath.Join(dir, ".westyx", "config"))
+	require.NoError(t, err)
+	assert.Equal(t, "7565e284-e100-4b05-970a-acf6b7dd4504", cfg.Tenant, "committed tenant must not be overwritten")
+	assert.Empty(t, cfg.Environment, "global default environment must not leak into committed config")
+	assert.Empty(t, cfg.Service, "one-off --service must not be persisted when scripts already exist")
+	assert.Equal(t, "dotnet run --project Api", cfg.Scripts["api"].Command)
+	assert.Equal(t, "dotnet run --project Worker", cfg.Scripts["worker"].Command)
+	assert.Equal(t, "dotnet format", cfg.Scripts["lint"].Command)
+}
+
+func TestRunDevSetup_RefusesNestedSubdirInsideGitRepo(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
+	subdir := filepath.Join(root, "src", "api")
+	require.NoError(t, os.MkdirAll(subdir, 0o755))
+
+	err := RunDevSetup(context.Background(), setupEnv(subdir), &multiSetupAPI{services: threeServices()}, DevSetupOptions{
+		CredsDir:  t.TempDir(),
+		OIDCToken: tok("jwt"),
+		Service:   "website-api",
+	})
+	require.NoError(t, err)
+	_, statErr := os.Stat(filepath.Join(subdir, ".westyx"))
+	assert.True(t, os.IsNotExist(statErr), "nested subdirectory inside a git repo must not gain a .westyx/")
+}
+
+func TestRunDevSetup_AllowsSubdirWithDotEnvAndHomeDotfilesRepo(t *testing.T) {
+	t.Run("monorepo subdir with .env", func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
+		svcDir := filepath.Join(root, "services", "api")
+		require.NoError(t, os.MkdirAll(svcDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(svcDir, ".env"), []byte("PORT=8080\n"), 0o600))
+
+		require.NoError(t, RunDevSetup(context.Background(), setupEnv(svcDir), &multiSetupAPI{services: threeServices()}, DevSetupOptions{
+			CredsDir: t.TempDir(), OIDCToken: tok("jwt"), Service: "website-api",
+		}))
+		_, err := os.Stat(filepath.Join(svcDir, ".westyx", "config"))
+		require.NoError(t, err)
+	})
+
+	t.Run("empty project under dotfiles git home", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		require.NoError(t, os.Mkdir(filepath.Join(home, ".git"), 0o755))
+		projDir := filepath.Join(home, "Projects", "new-app")
+		require.NoError(t, os.MkdirAll(projDir, 0o755))
+
+		require.NoError(t, RunDevSetup(context.Background(), setupEnv(projDir), &multiSetupAPI{services: threeServices()}, DevSetupOptions{
+			CredsDir: t.TempDir(), OIDCToken: tok("jwt"), Service: "website-api",
+		}))
+		_, err := os.Stat(filepath.Join(projDir, ".westyx", "config"))
+		require.NoError(t, err)
+	})
 }

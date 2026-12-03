@@ -24,6 +24,7 @@ type Config struct {
 	Tenant      string // an id; a name is accepted on read and resolved by the caller
 	Project     string // likewise
 	Environment string
+	Service     string // optional default service for ad-hoc dev run / dev setup
 
 	// TenantName and ProjectName are the comment above the workspace block, so a
 	// person can read which ids they are. Read back for display only, never to
@@ -134,6 +135,8 @@ func applyKV(cfg *Config, curScript *Script, curBlock blockKind, key, val string
 			cfg.Project = val
 		case "environment":
 			cfg.Environment = val
+		case "service":
+			cfg.Service = val
 		}
 	case blockRun:
 		if key == "default_script" {
@@ -313,7 +316,12 @@ func renderScript(name string, sc Script) ([]string, error) {
 
 func renderWorkspace(cfg Config) ([]string, error) {
 	block := []string{workspaceHeader}
-	for _, kv := range [][2]string{{"tenant ", cfg.Tenant}, {"project", cfg.Project}, {"environment", cfg.Environment}} {
+	for _, kv := range [][2]string{
+		{"tenant ", cfg.Tenant},
+		{"project", cfg.Project},
+		{"environment", cfg.Environment},
+		{"service", cfg.Service},
+	} {
 		if kv[1] == "" {
 			continue
 		}
