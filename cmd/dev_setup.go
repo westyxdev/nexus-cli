@@ -410,27 +410,8 @@ func devSetupWorkspace(env *Env, serviceFlag string) (projectconfig.Config, bool
 	cfg, err := projectconfig.Parse(path)
 	switch {
 	case err == nil:
-		updated := cfg
-		if updated.Tenant == "" && updated.Project == "" && env.TenantID != "" && env.ProjectID != "" {
-			updated.Tenant = env.TenantID
-			updated.Project = env.ProjectID
-		}
-		if updated.Environment == "" && env.Environment != "" && env.EnvironmentSource != envSourceGlobal {
-			updated.Environment = env.Environment
-		}
-		if len(cfg.Scripts) == 0 && serviceFlag != "" {
-			updated.Service = serviceFlag
-		}
-		if updated.Tenant != "" && updated.Project != "" &&
-			(updated.Tenant != cfg.Tenant || updated.Project != cfg.Project ||
-				updated.Environment != cfg.Environment || updated.Service != cfg.Service) {
-			updated.TenantName, updated.ProjectName = storedContextNames(env)
-			if err := projectconfig.Ensure(path, updated); err != nil {
-				return projectconfig.Config{}, false, err
-			}
-			cfg = updated
-		}
-		return cfg, true, nil
+		updated, err := refreshExistingWorkspace(env, path, cfg, serviceFlag)
+		return updated, err == nil, err
 	case !errors.Is(err, fs.ErrNotExist):
 		return projectconfig.Config{}, false, err
 	case !canCreateWorkspace(env.CWD):
@@ -438,6 +419,30 @@ func devSetupWorkspace(env *Env, serviceFlag string) (projectconfig.Config, bool
 	}
 	cfg, err = createWorkspace(env, path, serviceFlag)
 	return cfg, err == nil, err
+}
+
+func refreshExistingWorkspace(env *Env, path string, cfg projectconfig.Config, serviceFlag string) (projectconfig.Config, error) {
+	updated := cfg
+	if updated.Tenant == "" && updated.Project == "" && env.TenantID != "" && env.ProjectID != "" {
+		updated.Tenant = env.TenantID
+		updated.Project = env.ProjectID
+	}
+	if updated.Environment == "" && env.Environment != "" && env.EnvironmentSource != envSourceGlobal {
+		updated.Environment = env.Environment
+	}
+	if len(cfg.Scripts) == 0 && serviceFlag != "" {
+		updated.Service = serviceFlag
+	}
+	changed := updated.Tenant != cfg.Tenant || updated.Project != cfg.Project ||
+		updated.Environment != cfg.Environment || updated.Service != cfg.Service
+	if !changed || updated.Tenant == "" || updated.Project == "" {
+		return cfg, nil
+	}
+	updated.TenantName, updated.ProjectName = storedContextNames(env)
+	if err := projectconfig.Ensure(path, updated); err != nil {
+		return projectconfig.Config{}, err
+	}
+	return updated, nil
 }
 
 // createWorkspace writes .westyx/config from the active context: ids, with
