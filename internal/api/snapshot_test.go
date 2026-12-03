@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/westyxdev/nexus-cli/internal/api"
@@ -251,5 +253,22 @@ func TestRestoreSnapshot_OmitsServiceIDsWhenEmpty(t *testing.T) {
 	}
 	if _, ok := m["service_ids"]; ok {
 		t.Errorf("expected service_ids to be omitted, got %s", gotBody)
+	}
+}
+
+func TestCreateSnapshot_NotAvailableFriendlyError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(`{"error":"snapshots_not_available"}`)) //nolint:errcheck
+	}))
+	defer srv.Close()
+
+	client := api.NewClient(srv.URL, srv.Client())
+	_, err := client.CreateSnapshot(context.Background(), "proj-1", api.CreateSnapshotRequest{Env: "develop"})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "Snapshots add-on (Small+) or upgrade to Large tier") {
+		t.Errorf("expected friendly tier error, got: %v", err)
 	}
 }

@@ -113,9 +113,16 @@ type RestoreSnapshotRequest struct {
 func snapshotError(resp *http.Response) error {
 	body, _ := io.ReadAll(resp.Body)
 	var er struct {
-		Error string `json:"error"`
+		Error   string `json:"error"`
+		Message string `json:"message"`
 	}
 	json.Unmarshal(body, &er) //nolint:errcheck
+	if er.Error == "snapshots_not_available" {
+		if er.Message != "" {
+			return errors.New(er.Message)
+		}
+		return errors.New("snapshots are not available on this tier - enable the Snapshots add-on (Small+) or upgrade to Large tier")
+	}
 	if er.Error != "" {
 		return errors.New(er.Error)
 	}

@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -47,6 +49,7 @@ type pushStatus int
 const (
 	statusCreated pushStatus = iota
 	statusUpdated
+	statusUnchanged
 	statusSkipped
 	statusFailed
 )
@@ -83,6 +86,20 @@ func RunDevPush(ctx context.Context, env *Env, wxPath string, overwrite, ask boo
 		return err
 	}
 
+	// Fail closed: never silently fall back to a shared environment (e.g. develop).
+	personalEnv, err := env.Client.GetMyPersonalEnv(ctx, projectID)
+	if err != nil {
+		if errors.Is(err, api.ErrNoPersonalEnv) {
+			return clierror.ErrAuth(
+				"no personal environment found for your account in this project " +
+					"(only lead_developer, developer, devops, and tester roles get a personal environment). " +
+					"'westyx dev push' only writes to your personal environment; " +
+					"to push to a shared environment, use 'westyx push --env <env>'",
+			)
+		}
+		return fmt.Errorf("resolve personal environment: %w", err)
+	}
+
 	// --ask falls back to keep in non-interactive mode.
 	effectiveAsk := ask
 	if ask && !isStdinTerminal() {
@@ -90,16 +107,21 @@ func RunDevPush(ctx context.Context, env *Env, wxPath string, overwrite, ask boo
 		effectiveAsk = false
 	}
 
-	if err := devPushCreateServices(ctx, env, wx, projectID, wxPath); err != nil {
+	if err := devPushVerifyAndCreateServices(ctx, env, wx, projectID, personalEnv.EnvName, wxPath); err != nil {
 		return err
 	}
 
 	// Resource push.
 	flags := conflict.Flags{Overwrite: overwrite, Ask: effectiveAsk}
-	created, updated, skipped, failed := devPushApplyResources(ctx, env, wx, flags)
+	created, updated, unchanged, skipped, failed := devPushApplyResources(ctx, env, wx, flags)
 
-	fmt.Fprintf(env.Out, "Push complete: %d created · %d updated · %d skipped · %d failed\n",
-		created, updated, skipped, failed)
+	if unchanged > 0 {
+		fmt.Fprintf(env.Out, "Push complete: %d created · %d updated · %d unchanged · %d skipped · %d failed\n",
+			created, updated, unchanged, skipped, failed)
+	} else {
+		fmt.Fprintf(env.Out, "Push complete: %d created · %d updated · %d skipped · %d failed\n",
+			created, updated, skipped, failed)
+	}
 
 	if failed > 0 {
 		return clierror.ErrPartial("some resources failed - fix failed entries and re-run")
@@ -107,8 +129,7 @@ func RunDevPush(ctx context.Context, env *Env, wxPath string, overwrite, ask boo
 	return nil
 }
 
-// devPushResolveProject validates that a tenant is resolvable (fail-fast) and
-// resolves the project ID from the environment or the .wx workspace block.
+// devPushResolveProject validates that a tenant and project are resolvable (fail-fast).
 func devPushResolveProject(env *Env, wx wxfile.File) (string, error) {
 	tenantID := env.TenantID
 	if tenantID == "" {
@@ -121,12 +142,42 @@ func devPushResolveProject(env *Env, wx wxfile.File) (string, error) {
 	if projectID == "" {
 		projectID = wx.Workspace.Project
 	}
+	if projectID == "" {
+		return "", clierror.ErrUsage("cannot resolve project - set --project, WESTYX_PROJECT, or add a workspace block to the .wx file")
+	}
 	return projectID, nil
 }
 
-// devPushCreateServices creates every service that has an empty ID, writing the
-// new UUID back to the .wx file immediately after each creation.
-func devPushCreateServices(ctx context.Context, env *Env, wx wxfile.File, projectID, wxPath string) error {
+// devPushVerifyAndCreateServices ensures every existing service ID belongs to personalEnvName
+// and creates missing services directly inside personalEnvName (never a shared env).
+func devPushVerifyAndCreateServices(ctx context.Context, env *Env, wx wxfile.File, projectID, personalEnvName, wxPath string) error {
+	hasExistingID := false
+	for _, svc := range wx.Services {
+		if svc.ID != "" {
+			hasExistingID = true
+			break
+		}
+	}
+	if hasExistingID {
+		personalServices, err := env.Client.ListServices(ctx, projectID, personalEnvName)
+		if err != nil {
+			return fmt.Errorf("list personal environment services: %w", err)
+		}
+		allowedIDs := make(map[string]bool, len(personalServices))
+		for _, ps := range personalServices {
+			allowedIDs[ps.ID] = true
+		}
+		for _, svc := range wx.Services {
+			if svc.ID != "" && !allowedIDs[svc.ID] {
+				return clierror.ErrAuth(fmt.Sprintf(
+					"service %q (id %s) does not belong to your personal environment %q - "+
+						"'westyx dev push' refuses to mutate shared environments; use 'westyx push --env <env>' instead",
+					svc.Name, svc.ID, personalEnvName,
+				))
+			}
+		}
+	}
+
 	for i, svc := range wx.Services {
 		if svc.ID != "" {
 			continue
@@ -135,6 +186,7 @@ func devPushCreateServices(ctx context.Context, env *Env, wx wxfile.File, projec
 			ProjectID:  projectID,
 			Name:       svc.Name,
 			Kind:       serviceKind(svc.Type),
+			Env:        personalEnvName,
 			IsUmbrella: svc.Type == "umbrella",
 		}
 		result, err := env.Client.CreateService(ctx, req)
@@ -152,34 +204,76 @@ func devPushCreateServices(ctx context.Context, env *Env, wx wxfile.File, projec
 }
 
 // devPushApplyResources pushes every resource and returns the outcome tallies.
-func devPushApplyResources(ctx context.Context, env *Env, wx wxfile.File, flags conflict.Flags) (created, updated, skipped, failed int) {
+func devPushApplyResources(ctx context.Context, env *Env, wx wxfile.File, flags conflict.Flags) (created, updated, unchanged, skipped, failed int) {
+	existingConfigsByService, configLoadErrs := loadOwnedConfigsByService(ctx, env.Client, wx)
 	for _, res := range wx.Resources {
 		svcID := serviceIDByName(wx.Services, res.Service)
-		r := pushResource(ctx, env.Client, env.Out, svcID, res, wx.Defaults, flags)
+		var r pushResult
+		if res.Kind == wxfile.Config && configLoadErrs[svcID] != nil {
+			r = pushResult{statusFailed, fmt.Sprintf("list existing configs: %v", configLoadErrs[svcID])}
+		} else {
+			r = pushResource(ctx, env.Client, env.Out, svcID, res, wx.Defaults, flags, existingConfigsByService[svcID])
+		}
 		printResourceLine(env.Out, r.status, res.Kind, res.Key, r.note)
 		switch r.status {
 		case statusCreated:
 			created++
 		case statusUpdated:
 			updated++
+		case statusUnchanged:
+			unchanged++
 		case statusSkipped:
 			skipped++
 		case statusFailed:
 			failed++
 		}
 	}
-	return created, updated, skipped, failed
+	return created, updated, unchanged, skipped, failed
+}
+
+// loadOwnedConfigsByService fetches existing service-owned configs once per service so pushConfig
+// can distinguish CREATED vs UPDATED vs UNCHANGED even though POST /configs upserts with 201.
+// Errors are recorded per service so callers fail closed instead of silently overwriting kept keys.
+func loadOwnedConfigsByService(ctx context.Context, client *api.Client, wx wxfile.File) (map[string]map[string]json.RawMessage, map[string]error) {
+	out := make(map[string]map[string]json.RawMessage)
+	errs := make(map[string]error)
+	seen := make(map[string]bool)
+	for _, res := range wx.Resources {
+		if res.Kind != wxfile.Config {
+			continue
+		}
+		svcID := serviceIDByName(wx.Services, res.Service)
+		if svcID == "" || seen[svcID] {
+			continue
+		}
+		seen[svcID] = true
+		items, err := client.ListConfigs(ctx, svcID)
+		if err != nil {
+			errs[svcID] = err
+			continue
+		}
+		m := make(map[string]json.RawMessage, len(items))
+		for _, item := range items {
+			if strings.HasPrefix(item.Source, "umbrella:") {
+				continue
+			}
+			m[item.Key] = item.Value
+		}
+		out[svcID] = m
+	}
+	return out, errs
 }
 
 func pushResource(ctx context.Context, client *api.Client, out interface{ Write([]byte) (int, error) },
-	svcID string, res wxfile.Resource, defaults wxfile.Defaults, flags conflict.Flags) pushResult {
+	svcID string, res wxfile.Resource, defaults wxfile.Defaults, flags conflict.Flags,
+	existingConfigs map[string]json.RawMessage) pushResult {
 
 	switch res.Kind {
 	case wxfile.Secret:
 		return pushSecret(ctx, client, svcID, res)
 	case wxfile.Config:
 		policy := conflict.EffectivePolicy(res.OnConflict, defaults.OnConflict)
-		return pushConfig(ctx, client, svcID, res, policy, flags)
+		return pushConfig(ctx, client, svcID, res, policy, flags, existingConfigs)
 	case wxfile.Flag:
 		return pushFlag(ctx, client, svcID, res)
 	default:
@@ -199,7 +293,14 @@ func pushSecret(ctx context.Context, client *api.Client, svcID string, res wxfil
 }
 
 func pushConfig(ctx context.Context, client *api.Client, svcID string, res wxfile.Resource,
-	policy conflict.Policy, flags conflict.Flags) pushResult {
+	policy conflict.Policy, flags conflict.Flags, existingConfigs map[string]json.RawMessage) pushResult {
+
+	if existingVal, exists := existingConfigs[res.Key]; exists {
+		if configValueMatches(existingVal, res.Value) {
+			return pushResult{statusUnchanged, ""}
+		}
+		return resolveConfigConflict(ctx, client, svcID, res, policy, flags)
+	}
 
 	err := client.CreateConfig(ctx, svcID, res.Key, res.Value)
 	if err == nil {
@@ -210,6 +311,21 @@ func pushConfig(ctx context.Context, client *api.Client, svcID string, res wxfil
 	if !errors.As(err, &ce) {
 		return pushResult{statusFailed, err.Error()}
 	}
+
+	return resolveConfigConflict(ctx, client, svcID, res, policy, flags)
+}
+
+func configValueMatches(existing json.RawMessage, want string) bool {
+	trimmed := bytes.TrimSpace(existing)
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return s == want
+	}
+	return string(trimmed) == want
+}
+
+func resolveConfigConflict(ctx context.Context, client *api.Client, svcID string, res wxfile.Resource,
+	policy conflict.Policy, flags conflict.Flags) pushResult {
 
 	action := conflict.Resolve(policy, flags)
 	if action == conflict.Prompt {
@@ -254,6 +370,8 @@ func printResourceLine(out interface{ Write([]byte) (int, error) }, status pushS
 		label = "  CREATED"
 	case statusUpdated:
 		label = "  UPDATED"
+	case statusUnchanged:
+		label = "  UNCHANGED"
 	case statusSkipped:
 		label = "  SKIPPED"
 	case statusFailed:
