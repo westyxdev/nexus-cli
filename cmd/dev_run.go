@@ -123,22 +123,9 @@ func RunDevRunArgs(
 	command := script.Command
 
 	// Live read: prefer live Nexus, fall back atomically to the cached snapshot.
-	var resources []wxfile.Resource
-	var src nexusread.Source
-	if profileUnreachable {
-		src = nexusread.SourceCached
-	} else {
-		resources, src, err = nexusread.Resolve(ctx, wxFile, runAPI, 2*time.Second)
-		if err != nil {
-			return err
-		}
-		if runAPI != nil && src == nexusread.SourceCached {
-			if wxPath != "" {
-				fmt.Fprintf(env.Err, "⚠ Nexus unreachable - using cached values from %s\n", wxPath)
-			} else {
-				fmt.Fprintf(env.Err, "⚠ Nexus unreachable and no local .wx cache found - running without injected Nexus values\n")
-			}
-		}
+	resources, src, err := devRunResolveResources(ctx, env, runAPI, wxFile, wxPath, profileUnreachable)
+	if err != nil {
+		return err
 	}
 
 	resources = devRunScriptResources(wxFile, script, resources)
@@ -180,7 +167,28 @@ func RunDevRunArgs(
 		}, time.Now())
 	}
 
-	baseEnv := withoutKeys(os.Environ(), nexusEnv)
+	return devRunDispatch(ctx, execHooks, broker != nil, withoutKeys(os.Environ(), nexusEnv), nexusEnv, commandArgs, command)
+}
+
+func devRunResolveResources(ctx context.Context, env *Env, runAPI DevRunAPI, wxFile wxfile.File, wxPath string, profileUnreachable bool) ([]wxfile.Resource, nexusread.Source, error) {
+	if profileUnreachable {
+		return nil, nexusread.SourceCached, nil
+	}
+	resources, src, err := nexusread.Resolve(ctx, wxFile, runAPI, 2*time.Second)
+	if err != nil {
+		return nil, src, err
+	}
+	if runAPI != nil && src == nexusread.SourceCached {
+		if wxPath != "" {
+			fmt.Fprintf(env.Err, "⚠ Nexus unreachable - using cached values from %s\n", wxPath)
+		} else {
+			fmt.Fprintf(env.Err, "⚠ Nexus unreachable and no local .wx cache found - running without injected Nexus values\n")
+		}
+	}
+	return resources, src, nil
+}
+
+func devRunDispatch(ctx context.Context, execHooks DevRunExec, hasBroker bool, baseEnv, nexusEnv, commandArgs []string, command string) error {
 	if len(commandArgs) > 0 {
 		// RunArgs always supervises the child process directly (no sh -c), so
 		// defer broker.Close() stays active for frontend services too.
@@ -191,7 +199,7 @@ func RunDevRunArgs(
 		return runArgs(ctx, baseEnv, nexusEnv, commandArgs)
 	}
 	start := execHooks.ExecScript
-	if broker != nil {
+	if hasBroker {
 		start = devRunSupervisor(execHooks.RunScript)
 	}
 	return start(baseEnv, nexusEnv, command)
