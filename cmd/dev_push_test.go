@@ -192,20 +192,51 @@ type pushHarness struct {
 	// conflicts tracks which config keys should return 409
 	conflicts map[string]bool
 	// return these IDs for service creation
-	serviceID string
-	dir       string
+	serviceID         string
+	personalEnvName   string
+	personalEnvCode   int
+	personalEnvBody   string
+	existingServices  []api.Service
+	existingConfigs   []api.ConfigItem
+	listConfigsStatus int
+	lastServiceReq    api.NewServiceRequest
+	dir               string
 }
 
 func newPushHarness(t *testing.T) (*pushHarness, *httptest.Server, *api.Client) {
 	t.Helper()
 	h := &pushHarness{
-		conflicts: make(map[string]bool),
-		serviceID: "srv-uuid-123",
-		dir:       t.TempDir(),
+		conflicts:       make(map[string]bool),
+		serviceID:       "srv-uuid-123",
+		personalEnvName: "dev-alice",
+		personalEnvCode: http.StatusOK,
+		existingServices: []api.Service{
+			{ID: "svc-existing-uuid", Name: "svc", Env: "dev-alice"},
+			{ID: "srv-uuid-123", Name: "svc", Env: "dev-alice"},
+		},
+		dir: t.TempDir(),
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/personal-environments/me"):
+			if h.personalEnvCode != http.StatusOK {
+				w.WriteHeader(h.personalEnvCode)
+				if h.personalEnvBody != "" {
+					w.Write([]byte(h.personalEnvBody)) //nolint:errcheck
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(api.PersonalEnv{ //nolint:errcheck
+				ID: "de-1", ProjectID: "p-uuid", EnvName: h.personalEnvName,
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/services":
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(h.existingServices) //nolint:errcheck
+
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/services":
+			json.NewDecoder(r.Body).Decode(&h.lastServiceReq) //nolint:errcheck
 			h.svcCreated++
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
@@ -214,6 +245,18 @@ func newPushHarness(t *testing.T) (*pushHarness, *httptest.Server, *api.Client) 
 		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/secrets"):
 			h.secretCreated++
 			w.WriteHeader(http.StatusCreated)
+
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/configs"):
+			if h.listConfigsStatus != 0 && h.listConfigsStatus != http.StatusOK {
+				w.WriteHeader(h.listConfigsStatus)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if h.existingConfigs == nil {
+				w.Write([]byte("[]")) //nolint:errcheck
+			} else {
+				json.NewEncoder(w).Encode(h.existingConfigs) //nolint:errcheck
+			}
 
 		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/configs"):
 			var body map[string]string
@@ -445,13 +488,23 @@ flag "new_feature" {
 }
 
 func TestRunDevPush_PartialFailure_Exit4(t *testing.T) {
-	// Use a server that always errors on configs
+	// Use a server that allows personal env lookup but always errors on configs
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/configs") {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/personal-environments/me"):
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(api.PersonalEnv{ID: "de-1", ProjectID: "p-uuid", EnvName: "dev-alice"}) //nolint:errcheck
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/services":
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode([]api.Service{{ID: "srv-uuid-123", Name: "svc", Env: "dev-alice"}}) //nolint:errcheck
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/configs"):
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte("[]")) //nolint:errcheck
+		case strings.Contains(r.URL.Path, "/configs"):
 			w.WriteHeader(http.StatusInternalServerError)
-			return
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	}))
 	defer srv.Close()
 	client := api.NewClient(srv.URL, srv.Client())
@@ -498,4 +551,171 @@ secret "api_token" {
 	require.NoError(t, cmd.RunDevPush(context.Background(), env, path, false, false))
 	assert.Equal(t, 1, h.secretCreated, "only the secret that has a value is pushed")
 	assert.Regexp(t, `SKIPPED\s+secret\s+db_password\s+no value`, out.String())
+}
+
+func TestRunDevPush_NoPersonalEnv_FailsClosed(t *testing.T) {
+	for _, code := range []int{http.StatusForbidden, http.StatusNotFound} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			h, _, client := newPushHarness(t)
+			h.personalEnvCode = code
+			path := h.writeWx(t, minimalValidWx)
+			var buf bytes.Buffer
+			env := h.envWithBuf(t, client, &buf)
+
+			err := cmd.RunDevPush(context.Background(), env, path, false, false)
+			require.Error(t, err)
+			var ce *clierror.CLIError
+			require.ErrorAs(t, err, &ce)
+			assert.Equal(t, 3, ce.Code)
+			assert.Contains(t, ce.Msg, "no personal environment")
+			assert.Contains(t, ce.Msg, "westyx push --env")
+			assert.Equal(t, 0, h.svcCreated, "must not create any service when personal env is missing")
+			assert.Equal(t, 0, h.configCreated, "must not mutate any config when personal env is missing")
+		})
+	}
+}
+
+func TestRunDevPush_SharedEnvServiceID_FailsClosed(t *testing.T) {
+	h, _, client := newPushHarness(t)
+	h.existingServices = []api.Service{} // svc-existing-uuid is NOT in dev-alice
+	path := h.writeWx(t, minimalValidWx)
+	var buf bytes.Buffer
+	env := h.envWithBuf(t, client, &buf)
+
+	err := cmd.RunDevPush(context.Background(), env, path, false, false)
+	require.Error(t, err)
+	var ce *clierror.CLIError
+	require.ErrorAs(t, err, &ce)
+	assert.Equal(t, 3, ce.Code)
+	assert.Contains(t, ce.Msg, "does not belong to your personal environment")
+	assert.Equal(t, 0, h.configCreated)
+}
+
+func TestRunDevPush_CreatesServiceInPersonalEnv(t *testing.T) {
+	h, _, client := newPushHarness(t)
+	wx := `workspace {
+  tenant  = "t-uuid"
+  project = "p-uuid"
+}
+
+service "new-api" {
+  id   = ""
+  type = "backend"
+}
+`
+	path := h.writeWx(t, wx)
+	var buf bytes.Buffer
+	env := h.envWithBuf(t, client, &buf)
+
+	require.NoError(t, cmd.RunDevPush(context.Background(), env, path, false, false))
+	assert.Equal(t, 1, h.svcCreated)
+	assert.Equal(t, "dev-alice", h.lastServiceReq.Env)
+}
+
+func TestRunDevPush_DistinguishesCreatedUpdatedUnchangedConfigs(t *testing.T) {
+	h, _, client := newPushHarness(t)
+	h.existingConfigs = []api.ConfigItem{
+		{Key: "SAME_KEY", Value: json.RawMessage(`"same-val"`)},
+		{Key: "CHANGED_KEY", Value: json.RawMessage(`"old-val"`)},
+	}
+	wx := `workspace {
+  tenant  = "t-uuid"
+  project = "p-uuid"
+}
+
+service "svc" {
+  id   = "svc-existing-uuid"
+  type = "backend"
+}
+
+config "NEW_KEY" {
+  service = "svc"
+  value   = "brand-new"
+}
+
+config "SAME_KEY" {
+  service = "svc"
+  value   = "same-val"
+}
+
+config "CHANGED_KEY" {
+  service = "svc"
+  value   = "new-val"
+}
+`
+	path := h.writeWx(t, wx)
+	var buf bytes.Buffer
+	env := h.envWithBuf(t, client, &buf)
+
+	require.NoError(t, cmd.RunDevPush(context.Background(), env, path, true, false))
+	assert.Equal(t, 1, h.configCreated)
+	assert.Equal(t, 1, h.configUpdated)
+	out := buf.String()
+	assert.Regexp(t, `CREATED\s+config\s+NEW_KEY`, out)
+	assert.Regexp(t, `UNCHANGED\s+config\s+SAME_KEY`, out)
+	assert.Regexp(t, `UPDATED\s+config\s+CHANGED_KEY`, out)
+	assert.Contains(t, out, "1 created · 1 updated · 1 unchanged")
+}
+
+func TestRunDevPush_ListConfigsError_FailsClosedWithoutOverwriting(t *testing.T) {
+	h, _, client := newPushHarness(t)
+	h.listConfigsStatus = http.StatusInternalServerError
+	path := h.writeWx(t, minimalValidWx)
+	var buf bytes.Buffer
+	env := h.envWithBuf(t, client, &buf)
+
+	err := cmd.RunDevPush(context.Background(), env, path, false, false)
+	require.Error(t, err)
+	assert.Equal(t, 0, h.configCreated, "must not upsert when ListConfigs fails")
+	assert.Contains(t, buf.String(), "FAILED")
+}
+
+func TestRunDevPush_SemanticConfigComparison_HandlesSpecialCharsAndNumbers(t *testing.T) {
+	h, _, client := newPushHarness(t)
+	h.existingConfigs = []api.ConfigItem{
+		{Key: "URL_KEY", Value: json.RawMessage(`"https://a.test/?x=1&y=2"`)},
+		{Key: "PORT_KEY", Value: json.RawMessage(`8080`)},
+	}
+	wx := `workspace {
+  tenant  = "t-uuid"
+  project = "p-uuid"
+}
+
+service "svc" {
+  id   = "svc-existing-uuid"
+  type = "backend"
+}
+
+config "URL_KEY" {
+  service = "svc"
+  value   = "https://a.test/?x=1&y=2"
+}
+
+config "PORT_KEY" {
+  service = "svc"
+  value   = "8080"
+}
+`
+	path := h.writeWx(t, wx)
+	var buf bytes.Buffer
+	env := h.envWithBuf(t, client, &buf)
+
+	require.NoError(t, cmd.RunDevPush(context.Background(), env, path, false, false))
+	assert.Equal(t, 0, h.configCreated)
+	assert.Equal(t, 0, h.configUpdated)
+	assert.Contains(t, buf.String(), "2 unchanged")
+}
+
+func TestRunDevPush_TenantAccessDenied403_SurfacesRealError(t *testing.T) {
+	h, _, client := newPushHarness(t)
+	h.personalEnvCode = http.StatusForbidden
+	h.personalEnvBody = `{"error":"tenant_access_denied"}`
+	path := h.writeWx(t, minimalValidWx)
+	var buf bytes.Buffer
+	env := h.envWithBuf(t, client, &buf)
+
+	err := cmd.RunDevPush(context.Background(), env, path, false, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not a member of the configured tenant")
+	assert.NotContains(t, err.Error(), "no personal environment")
 }

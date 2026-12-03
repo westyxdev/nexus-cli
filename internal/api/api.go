@@ -61,6 +61,8 @@ func mapForbiddenReason(body []byte) string {
 		return "forbidden: this project's tier does not include feature-flag writes for the target environment"
 	case "addon_required":
 		return "forbidden: this operation requires an addon that is not enabled for this project"
+	case "snapshots_not_available":
+		return "snapshots are not available on this tier - enable the Snapshots add-on (Small+) or upgrade to Large tier"
 	case "tenant_access_denied":
 		return "forbidden: you are not a member of the configured tenant (check .westyx/config or run 'westyx tenant set')"
 	default:
@@ -379,6 +381,19 @@ func (c *Client) CreateSecretWithOptions(ctx context.Context, serviceID, key, va
 		payload["metadata"] = metadata
 	}
 	return c.postResource(ctx, url, key, payload)
+}
+
+// ConfigItem is a single entry returned by GET /v1/admin/services/:id/configs.
+type ConfigItem struct {
+	Key    string          `json:"key"`
+	Value  json.RawMessage `json:"value"`
+	Source string          `json:"source,omitempty"`
+}
+
+// ListConfigs returns all configs visible on serviceID (owned and inherited).
+func (c *Client) ListConfigs(ctx context.Context, serviceID string) ([]ConfigItem, error) {
+	url := fmt.Sprintf("%s/v1/admin/services/%s/configs", c.base, serviceID)
+	return doJSONList[ConfigItem](c, ctx, url)
 }
 
 // CreateConfig creates a new config for serviceID. Returns ErrConflict if key exists.

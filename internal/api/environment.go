@@ -2,9 +2,14 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	neturl "net/url"
+
+	"github.com/westyxdev/nexus-cli/internal/clierror"
 )
 
 // ProjectEnvironment describes one project-scoped shared environment returned
@@ -104,4 +109,52 @@ func (c *Client) doNoBodyStatus(ctx context.Context, method, url string, body an
 		return statusError(resp)
 	}
 	return nil
+}
+
+// PersonalEnv is the response from GET /v1/admin/projects/:id/personal-environments/me.
+type PersonalEnv struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	EnvName   string `json:"env_name"`
+}
+
+// ErrNoPersonalEnv indicates the caller does not have a personal environment in the project.
+var ErrNoPersonalEnv = errors.New("no personal environment")
+
+// GetMyPersonalEnv returns the caller's personal environment for projectID, or ErrNoPersonalEnv on 403/404.
+func (c *Client) GetMyPersonalEnv(ctx context.Context, projectID string) (PersonalEnv, error) {
+	url := fmt.Sprintf("%s/v1/admin/projects/%s/personal-environments/me", c.base, neturl.PathEscape(projectID))
+	resp, err := c.sendWith(ctx, c.raw, http.MethodGet, url, nil)
+	if err != nil {
+		return PersonalEnv{}, err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	if resp.StatusCode == http.StatusUnauthorized {
+		return PersonalEnv{}, clierror.ErrAuth("unauthenticated - run 'westyx login' first")
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return PersonalEnv{}, ErrNoPersonalEnv
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		body, _ := io.ReadAll(resp.Body)
+		var er struct {
+			Error string `json:"error"`
+		}
+		json.Unmarshal(body, &er) //nolint:errcheck
+		if er.Error == "" || er.Error == "forbidden" || er.Error == "role_insufficient" {
+			return PersonalEnv{}, ErrNoPersonalEnv
+		}
+		return PersonalEnv{}, clierror.ErrAuth(mapForbiddenReason(body))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return PersonalEnv{}, statusError(resp)
+	}
+	var out PersonalEnv
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return PersonalEnv{}, fmt.Errorf("decode %s: %w", resp.Request.URL.Path, err)
+	}
+	if out.EnvName == "" {
+		return PersonalEnv{}, ErrNoPersonalEnv
+	}
+	return out, nil
 }
