@@ -597,3 +597,40 @@ func TestAddScript_RefusesALineBreak(t *testing.T) {
 		t.Errorf("file changed:\n%s", after)
 	}
 }
+
+func TestEnsure_PersistsWorkspaceServiceAndPreservesScripts(t *testing.T) {
+	existing := `workspace {
+  tenant  = "t-1"
+  project = "p-1"
+}
+
+run {
+  default_script = "api"
+}
+
+script "api" {
+  command = "go run ."
+  service = "backend-api"
+}
+`
+	path := writeFile(t, t.TempDir(), "config", existing)
+	updated := projectconfig.Config{
+		Tenant:      "t-1",
+		Project:     "p-1",
+		Environment: "develop",
+		Service:     "arcade-api",
+	}
+	if err := projectconfig.Ensure(path, updated); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	got, err := projectconfig.Parse(path)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if got.Service != "arcade-api" || got.Environment != "develop" {
+		t.Errorf("workspace = {env:%q service:%q}, want {develop arcade-api}", got.Environment, got.Service)
+	}
+	if got.DefaultScript != "api" || got.Scripts["api"].Command != "go run ." || got.Scripts["api"].Service != "backend-api" {
+		t.Errorf("existing run/script blocks lost: %+v", got)
+	}
+}

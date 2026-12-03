@@ -846,3 +846,128 @@ func TestRunDevRun_AdHocCommandWithoutServiceFlag_PrintsPassServiceNotice(t *tes
 		t.Errorf("expected --service notice, got: %q", stderr)
 	}
 }
+
+func TestRunDevRunArgs_AdHocPreservesExactArgvWithoutShell(t *testing.T) {
+	dir := t.TempDir()
+	writeRunConfig(t, dir, "workspace {\n  tenant = \"acme\"\n  project = \"backend\"\n}\n")
+	writeRunWx(t, dir, ".wx", minimalWx)
+
+	wantArgv := []string{"node", "-e", "console.log('EP=' + process.env.WESTYX_SERVICE_ENDPOINT)"}
+	var gotArgv []string
+	var scriptCalled bool
+
+	err := RunDevRunArgs(context.Background(), devRunEnv(t, dir), nil, "", wantArgv, "", DevRunExec{
+		ExecScript: func(_, _ []string, _ string) error { scriptCalled = true; return nil },
+		RunScript:  func(_, _ []string, _ string) error { scriptCalled = true; return nil },
+		RunArgs: func(_ context.Context, _, _, argv []string) error {
+			gotArgv = argv
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if scriptCalled {
+		t.Error("ad-hoc -- command must not invoke ExecScript/RunScript (sh -c)")
+	}
+	if !slices.Equal(gotArgv, wantArgv) {
+		t.Errorf("argv = %#v, want %#v", gotArgv, wantArgv)
+	}
+}
+
+func TestRunDevRunArgs_AdHocWithServiceFlagWorksWithoutConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	credsDir := t.TempDir()
+	if err := devcreds.Save(credsDir, []devcreds.Entry{{
+		ServiceID: "s-1", ServiceName: "arcade-api", ProjectID: "p-1",
+		Endpoint: "https://arcade.westyx.dev", Token: "tok", ExpiresAt: time.Now().Add(8 * time.Hour),
+	}}); err != nil {
+		t.Fatalf("save creds: %v", err)
+	}
+
+	env := devRunEnv(t, dir)
+	env.ProjectID = "p-1"
+	env.CredsDir = credsDir
+	env.Service = "arcade-api"
+
+	runAPI := &fakeRunAPI{
+		services: map[string]api.Service{
+			"arcade-api": {ID: "s-1", Name: "arcade-api", Kind: "backend", Env: "develop", Endpoint: "https://arcade.westyx.dev"},
+		},
+		resources: map[string][]api.Resource{
+			"s-1": {{Kind: "config", Key: "LIVE_KEY", Value: "live-val"}},
+		},
+	}
+
+	var gotExtra []string
+	var gotArgv []string
+	err := RunDevRunArgs(context.Background(), env, runAPI, "", []string{"printenv", "WESTYX_SERVICE_ENDPOINT"}, "", DevRunExec{
+		RunArgs: func(_ context.Context, _, extra, argv []string) error {
+			gotExtra = extra
+			gotArgv = argv
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected ad-hoc --service run to succeed without .westyx/config: %v", err)
+	}
+	if !slices.Equal(gotArgv, []string{"printenv", "WESTYX_SERVICE_ENDPOINT"}) {
+		t.Errorf("argv = %#v", gotArgv)
+	}
+	if !slices.Contains(gotExtra, "LIVE_KEY=live-val") {
+		t.Errorf("expected LIVE_KEY=live-val in %v", gotExtra)
+	}
+	if !slices.Contains(gotExtra, "WESTYX_SERVICE_ENDPOINT=https://arcade.westyx.dev") {
+		t.Errorf("expected WESTYX_SERVICE_ENDPOINT in %v", gotExtra)
+	}
+}
+
+func TestRunDevRunArgs_AdHocWithoutWxWarnsWhenNexusUnreachable(t *testing.T) {
+	dir := t.TempDir()
+	credsDir := t.TempDir()
+	if err := devcreds.Save(credsDir, []devcreds.Entry{{
+		ServiceID: "s-1", ServiceName: "arcade-api", ProjectID: "p-1",
+		Endpoint: "https://arcade.westyx.dev", Token: "tok", ExpiresAt: time.Now().Add(8 * time.Hour),
+	}}); err != nil {
+		t.Fatalf("save creds: %v", err)
+	}
+
+	env := devRunEnv(t, dir)
+	env.ProjectID = "p-1"
+	env.CredsDir = credsDir
+	env.Service = "arcade-api"
+
+	offline := &fakeRunAPI{serviceErr: errors.New("dial tcp: connection refused")}
+	err := RunDevRunArgs(context.Background(), env, offline, "", []string{"echo", "ok"}, "", DevRunExec{
+		RunArgs: func(_ context.Context, _, _, _ []string) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("expected credential fallback to allow run: %v", err)
+	}
+	stderr := env.Err.(*bytes.Buffer).String()
+	if !strings.Contains(stderr, "no local .wx cache") {
+		t.Errorf("expected warning about missing .wx cache, got: %q", stderr)
+	}
+	if strings.Contains(stderr, "(live)") {
+		t.Errorf("banner must not claim (live) when Nexus was unreachable: %q", stderr)
+	}
+}
+
+func TestRunDevRunArgs_AdHocWithoutWxFailsOnAuthError(t *testing.T) {
+	dir := t.TempDir()
+	env := devRunEnv(t, dir)
+	env.ProjectID = "p-1"
+	env.Service = "arcade-api"
+
+	authFail := &fakeRunAPI{serviceErr: clierror.ErrAuth("token expired")}
+	var ran bool
+	err := RunDevRunArgs(context.Background(), env, authFail, "", []string{"echo", "ok"}, "", DevRunExec{
+		RunArgs: func(_ context.Context, _, _, _ []string) error { ran = true; return nil },
+	})
+	if err == nil || ran {
+		t.Fatalf("expected auth error to stop before running: ran=%v err=%v", ran, err)
+	}
+	if clierror.ExitCode(err) != 3 {
+		t.Errorf("exit code = %d, want 3 (err=%v)", clierror.ExitCode(err), err)
+	}
+}

@@ -108,7 +108,7 @@ func RunDevSetup(ctx context.Context, env *Env, setupAPI DevSetupAPI, opts DevSe
 	if opts.OIDCToken() == "" {
 		return clierror.ErrAuth("not logged in - run 'westyx login', then 'westyx dev setup' again")
 	}
-	cfg, err := devSetupProject(ctx, env, setupAPI, opts)
+	cfg, inProject, err := devSetupProject(ctx, env, setupAPI, opts)
 	if err != nil {
 		return err
 	}
@@ -117,9 +117,15 @@ func RunDevSetup(ctx context.Context, env *Env, setupAPI DevSetupAPI, opts DevSe
 		return err
 	}
 	defer func() { reportSetupActions(env, actions) }()
-	targets, err := devSetupTargets(cfg, opts.Service)
+	targets, inferredService, err := devSetupTargets(ctx, env, setupAPI, cfg, opts.Service)
 	if err != nil {
 		return err
+	}
+	if inProject && inferredService != "" && cfg.Service == "" && len(cfg.Scripts) == 0 && cfg.Tenant != "" && cfg.Project != "" {
+		cfg.Service = inferredService
+		if err := projectconfig.Ensure(workspaceConfigPath(env.CWD), cfg); err != nil {
+			return err
+		}
 	}
 	issued, credErr := devSetupCredentials(ctx, env, setupAPI, opts, targets)
 	frontend, err := devSetupFrontend(env, issued)
@@ -134,26 +140,26 @@ func RunDevSetup(ctx context.Context, env *Env, setupAPI DevSetupAPI, opts DevSe
 }
 
 // devSetupProject covers the project half - workspace, values, .env.westyx -
-// and returns the workspace configuration.
-func devSetupProject(ctx context.Context, env *Env, setupAPI DevSetupAPI, opts DevSetupOptions) (projectconfig.Config, error) {
-	cfg, inProject, err := devSetupWorkspace(env)
+// and returns the workspace configuration and whether a workspace is present.
+func devSetupProject(ctx context.Context, env *Env, setupAPI DevSetupAPI, opts DevSetupOptions) (projectconfig.Config, bool, error) {
+	cfg, inProject, err := devSetupWorkspace(env, opts.Service)
 	if err != nil {
-		return cfg, err
+		return cfg, false, err
 	}
 	if !inProject {
 		if opts.EnvFile {
-			return cfg, clierror.ErrUsage("--env-file needs a project directory (one with .git, .env or .westyx)")
+			return cfg, false, clierror.ErrUsage("--env-file cannot be used in the home or root directory without an existing .westyx/config")
 		}
-		return cfg, nil
+		return cfg, false, nil
 	}
 	single := singleService(cfg, opts.Service)
 	if err := devSetupValues(ctx, env, setupAPI, single); err != nil {
-		return cfg, err
+		return cfg, true, err
 	}
 	if opts.EnvFile {
-		return cfg, devSetupEnvFile(ctx, env, setupAPI, single)
+		return cfg, true, devSetupEnvFile(ctx, env, setupAPI, single)
 	}
-	return cfg, nil
+	return cfg, true, nil
 }
 
 // defaultScriptName is the script dev setup writes for a project that has none.
@@ -242,27 +248,44 @@ func scriptByHandAction(project projectdetect.Project, service string) setupActi
 	}
 }
 
-// singleService is the one service in play - the flag, or the only service the
-// scripts name - or "" when there is not exactly one.
+// singleService is the one service in play - the flag, the only service the
+// scripts name, or (when no script names a service) the workspace default - or "".
 func singleService(cfg projectconfig.Config, flag string) string {
 	if flag != "" {
 		return flag
 	}
-	if named := scriptServices(cfg); len(named) == 1 {
+	named := scriptServices(cfg)
+	if len(named) == 1 {
 		return named[0]
+	}
+	if len(named) == 0 {
+		return cfg.Service
 	}
 	return ""
 }
 
-func devSetupTargets(cfg projectconfig.Config, flag string) ([]string, error) {
+func devSetupTargets(ctx context.Context, env *Env, setupAPI DevSetupAPI, cfg projectconfig.Config, flag string) ([]string, string, error) {
 	if flag != "" {
-		return []string{flag}, nil
+		return []string{flag}, "", nil
 	}
-	targets := scriptServices(cfg)
-	if len(targets) == 0 {
-		return nil, clierror.ErrUsage("no script in .westyx/config names a service - add service = \"<name>\" to a script block, or pass --service")
+	if targets := scriptServices(cfg); len(targets) > 0 {
+		return targets, "", nil
 	}
-	return targets, nil
+	if cfg.Service != "" {
+		return []string{cfg.Service}, "", nil
+	}
+	svc, others, err := defaultScriptService(ctx, env, setupAPI, "")
+	if err != nil {
+		return nil, "", err
+	}
+	if svc != "" {
+		return []string{svc}, svc, nil
+	}
+	msg := `no script in .westyx/config names a service - add service = "<name>" to a script block, or pass --service`
+	if len(others) > 0 {
+		msg += fmt.Sprintf(" (available: %s)", strings.Join(others, ", "))
+	}
+	return nil, "", clierror.ErrUsage(msg)
 }
 
 // devSetupCredentials issues a session per target and saves them in one write.
@@ -376,9 +399,10 @@ func scriptServices(cfg projectconfig.Config) []string {
 }
 
 // devSetupWorkspace returns the parsed .westyx/config, creating it from the
-// active context when this is a project directory without one. It never writes
-// outside a project: a setup started from a home directory must not litter it.
-func devSetupWorkspace(env *Env) (projectconfig.Config, bool, error) {
+// active context when absent, or filling missing workspace fields while keeping
+// committed values and existing run/script blocks untouched. It refuses to create
+// a new .westyx/ in the home directory, filesystem root, or inside a parent repo.
+func devSetupWorkspace(env *Env, serviceFlag string) (projectconfig.Config, bool, error) {
 	if env.CWD == "" {
 		return projectconfig.Config{}, false, nil
 	}
@@ -386,23 +410,48 @@ func devSetupWorkspace(env *Env) (projectconfig.Config, bool, error) {
 	cfg, err := projectconfig.Parse(path)
 	switch {
 	case err == nil:
+		updated := cfg
+		if updated.Tenant == "" && updated.Project == "" && env.TenantID != "" && env.ProjectID != "" {
+			updated.Tenant = env.TenantID
+			updated.Project = env.ProjectID
+		}
+		if updated.Environment == "" && env.Environment != "" && env.EnvironmentSource != envSourceGlobal {
+			updated.Environment = env.Environment
+		}
+		if len(cfg.Scripts) == 0 && serviceFlag != "" {
+			updated.Service = serviceFlag
+		}
+		if updated.Tenant != "" && updated.Project != "" &&
+			(updated.Tenant != cfg.Tenant || updated.Project != cfg.Project ||
+				updated.Environment != cfg.Environment || updated.Service != cfg.Service) {
+			updated.TenantName, updated.ProjectName = storedContextNames(env)
+			if err := projectconfig.Ensure(path, updated); err != nil {
+				return projectconfig.Config{}, false, err
+			}
+			cfg = updated
+		}
 		return cfg, true, nil
 	case !errors.Is(err, fs.ErrNotExist):
 		return projectconfig.Config{}, false, err
-	case !looksLikeProject(env.CWD):
+	case !canCreateWorkspace(env.CWD):
 		return projectconfig.Config{}, false, nil
 	}
-	cfg, err = createWorkspace(env, path)
+	cfg, err = createWorkspace(env, path, serviceFlag)
 	return cfg, err == nil, err
 }
 
 // createWorkspace writes .westyx/config from the active context: ids, with
 // the names above them when the stored context knows these ids.
-func createWorkspace(env *Env, path string) (projectconfig.Config, error) {
+func createWorkspace(env *Env, path, serviceFlag string) (projectconfig.Config, error) {
 	if env.TenantID == "" || env.ProjectID == "" {
 		return projectconfig.Config{}, clierror.ErrUsage("no active tenant or project to write into .westyx/config - pass --tenant and --project, or run 'westyx project set <name>'")
 	}
-	cfg := projectconfig.Config{Tenant: env.TenantID, Project: env.ProjectID, Environment: env.Environment}
+	cfg := projectconfig.Config{
+		Tenant:      env.TenantID,
+		Project:     env.ProjectID,
+		Environment: env.Environment,
+		Service:     serviceFlag,
+	}
 	cfg.TenantName, cfg.ProjectName = storedContextNames(env)
 	if err := projectconfig.Ensure(path, cfg); err != nil {
 		return projectconfig.Config{}, err
@@ -472,15 +521,45 @@ func devSetupValues(ctx context.Context, env *Env, setupAPI DevSetupAPI, single 
 	return nil
 }
 
-// looksLikeProject reports whether dir is a project root: it has version
-// control, a .env to migrate, or Westyx state already.
-func looksLikeProject(dir string) bool {
+// canCreateWorkspace reports whether dev setup may create a new .westyx/config
+// in dir. Any normal directory (including an empty project folder or a monorepo
+// service folder with its own .env) is allowed; the user's home directory, the
+// filesystem root, and plain subdirectories inside a parent git/westyx repo are
+// refused so they are never littered.
+func canCreateWorkspace(dir string) bool {
+	clean := filepath.Clean(dir)
+	if filepath.Dir(clean) == clean {
+		return false
+	}
+	var cleanHome string
+	if home, err := os.UserHomeDir(); err == nil {
+		cleanHome = filepath.Clean(home)
+		if clean == cleanHome {
+			return false
+		}
+	}
+	// If dir itself has a project marker (.git, .env, .westyx), always allow it.
 	for _, marker := range []string{".git", ".env", westyxDir} {
-		if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
+		if _, err := os.Stat(filepath.Join(clean, marker)); err == nil {
 			return true
 		}
 	}
-	return false
+	// Refuse creating a nested .westyx/ inside a parent repository's subdirectory.
+	// Stop at $HOME so a dotfiles git repo in ~ does not block projects beneath it.
+	for parent := filepath.Dir(clean); ; parent = filepath.Dir(parent) {
+		if cleanHome != "" && parent == cleanHome {
+			break
+		}
+		for _, marker := range []string{".git", westyxDir} {
+			if _, err := os.Stat(filepath.Join(parent, marker)); err == nil {
+				return false
+			}
+		}
+		if filepath.Dir(parent) == parent {
+			break
+		}
+	}
+	return true
 }
 
 func joinStrings(ss []string, sep string) string {

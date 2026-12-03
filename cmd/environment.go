@@ -59,6 +59,7 @@ var environmentCmd = &cobra.Command{
 var environmentListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List environments configured for the active project",
+	Args:  noArgs(""),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		env, err := newEnv(cmd)
 		if err != nil {

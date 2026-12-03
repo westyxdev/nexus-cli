@@ -201,3 +201,17 @@ func maxArgs(n int) cobra.PositionalArgs {
 		return nil
 	}
 }
+
+// noArgs rejects any positional argument with exit 2 (usage error).
+// When hint is non-empty, it tells the user which flag to pass instead.
+func noArgs(hint string) cobra.PositionalArgs {
+	return func(_ *cobra.Command, args []string) error {
+		if len(args) == 0 {
+			return nil
+		}
+		if hint != "" {
+			return clierror.ErrInvocation(fmt.Sprintf("unexpected argument %q - %s", args[0], hint))
+		}
+		return clierror.ErrInvocation(fmt.Sprintf("unexpected argument %q - this command takes no positional arguments", args[0]))
+	}
+}

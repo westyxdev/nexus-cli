@@ -45,6 +45,7 @@ var configSetCmd = &cobra.Command{
 var configListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List configs",
+	Args:  noArgs("use --service <name> to filter by service"),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		env, err := newEnv(cmd)
 		if err != nil {

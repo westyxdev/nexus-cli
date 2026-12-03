@@ -44,6 +44,7 @@ var flagSetCmd = &cobra.Command{
 var flagListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List feature flags",
+	Args:  noArgs("use --service <name> to filter by service"),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		env, err := newEnv(cmd)
 		if err != nil {

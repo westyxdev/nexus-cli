@@ -26,13 +26,22 @@ var devRunCmd = &cobra.Command{
 	Short: "Start a process with Nexus values injected as environment variables",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		dashIdx := cmd.ArgsLenAtDash()
-		var scriptArg, commandOverride string
+		var scriptArg string
+		var commandArgs []string
 		if dashIdx >= 0 {
-			if dashIdx > 0 {
+			if dashIdx > 1 {
+				return clierror.ErrInvocation(fmt.Sprintf("unexpected argument %q before '--' - pass at most one script name", args[1]))
+			}
+			if dashIdx == 1 {
 				scriptArg = args[0]
 			}
-			commandOverride = strings.Join(args[dashIdx:], " ")
-		} else if len(args) > 0 {
+			commandArgs = args[dashIdx:]
+			if len(commandArgs) == 0 {
+				return clierror.ErrInvocation("missing command after '--'")
+			}
+		} else if len(args) > 1 {
+			return clierror.ErrInvocation(fmt.Sprintf("unexpected argument %q - use '-- <command>' for ad-hoc commands", args[1]))
+		} else if len(args) == 1 {
 			scriptArg = args[0]
 		}
 
@@ -42,7 +51,11 @@ var devRunCmd = &cobra.Command{
 		}
 		env.Verbose, _ = cmd.Flags().GetBool("verbose")
 		env.Service, _ = cmd.Flags().GetString("service")
-		return RunDevRun(cmd.Context(), env, env.Client, scriptArg, commandOverride, runner.ExecScript, runner.RunScript)
+		return RunDevRunArgs(cmd.Context(), env, env.Client, scriptArg, commandArgs, "", DevRunExec{
+			ExecScript: runner.ExecScript,
+			RunScript:  runner.RunScript,
+			RunArgs:    runner.RunArgs,
+		})
 	},
 }
 
@@ -50,6 +63,13 @@ func init() {
 	devRunCmd.Flags().BoolP("verbose", "v", false, "Also list the names of the variables passed to the process")
 	devRunCmd.Flags().String("service", "", "Service to run as (exports its endpoint and scopes values; overrides a script's service)")
 	devCmd.AddCommand(devRunCmd)
+}
+
+// DevRunExec holds the process execution hooks used by dev run.
+type DevRunExec struct {
+	ExecScript func(base, extra []string, command string) error
+	RunScript  func(base, extra []string, command string) error
+	RunArgs    func(ctx context.Context, base, extra, argv []string) error
 }
 
 // RunDevRun executes westyx dev run; execFn replaces the process for backend scripts and runFn supervises frontend ones.
@@ -60,19 +80,42 @@ func RunDevRun(
 	scriptArg, commandOverride string,
 	execFn, runFn func(base, extra []string, command string) error,
 ) error {
+	return RunDevRunArgs(ctx, env, runAPI, scriptArg, nil, commandOverride, DevRunExec{
+		ExecScript: execFn,
+		RunScript:  runFn,
+		RunArgs:    runner.RunArgs,
+	})
+}
+
+// RunDevRunArgs executes westyx dev run. When commandArgs is non-empty (ad-hoc
+// `-- <cmd> [args...]`), it executes directly via execHooks.RunArgs without sh -c.
+func RunDevRunArgs(
+	ctx context.Context,
+	env *Env,
+	runAPI DevRunAPI,
+	scriptArg string,
+	commandArgs []string,
+	commandOverride string,
+	execHooks DevRunExec,
+) error {
 	configPath := workspaceConfigPath(env.CWD)
+	displayOverride := commandOverride
+	if len(commandArgs) > 0 {
+		displayOverride = formatDisplayArgs(commandArgs)
+	}
+	allowMissingConfig := scriptArg == "" && displayOverride != "" && env.Service != ""
 
-	cfg, err := devRunLoadConfig(configPath)
+	cfg, err := devRunLoadConfig(configPath, allowMissingConfig)
 	if err != nil {
 		return err
 	}
 
-	scriptName, script, isOverride, err := devRunResolveTargetScript(cfg, scriptArg, commandOverride, env.Service)
+	scriptName, script, isOverride, err := devRunResolveTargetScript(cfg, scriptArg, displayOverride, env.Service)
 	if err != nil {
 		return err
 	}
 
-	wxFile, wxPath, err := devRunLoadProfile(env, script)
+	wxFile, wxPath, profileUnreachable, err := devRunLoadProfile(ctx, env, runAPI, scriptName, script)
 	if err != nil {
 		return err
 	}
@@ -80,12 +123,22 @@ func RunDevRun(
 	command := script.Command
 
 	// Live read: prefer live Nexus, fall back atomically to the cached snapshot.
-	resources, src, err := nexusread.Resolve(ctx, wxFile, runAPI, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	if runAPI != nil && src == nexusread.SourceCached {
-		fmt.Fprintf(env.Err, "⚠ Nexus unreachable - using cached values from %s\n", wxPath)
+	var resources []wxfile.Resource
+	var src nexusread.Source
+	if profileUnreachable {
+		src = nexusread.SourceCached
+	} else {
+		resources, src, err = nexusread.Resolve(ctx, wxFile, runAPI, 2*time.Second)
+		if err != nil {
+			return err
+		}
+		if runAPI != nil && src == nexusread.SourceCached {
+			if wxPath != "" {
+				fmt.Fprintf(env.Err, "⚠ Nexus unreachable - using cached values from %s\n", wxPath)
+			} else {
+				fmt.Fprintf(env.Err, "⚠ Nexus unreachable and no local .wx cache found - running without injected Nexus values\n")
+			}
+		}
 	}
 
 	resources = devRunScriptResources(wxFile, script, resources)
@@ -127,17 +180,40 @@ func RunDevRun(
 		}, time.Now())
 	}
 
-	start := execFn
-	if broker != nil {
-		start = devRunSupervisor(runFn)
+	baseEnv := withoutKeys(os.Environ(), nexusEnv)
+	if len(commandArgs) > 0 {
+		// RunArgs always supervises the child process directly (no sh -c), so
+		// defer broker.Close() stays active for frontend services too.
+		runArgs := execHooks.RunArgs
+		if runArgs == nil {
+			runArgs = runner.RunArgs
+		}
+		return runArgs(ctx, baseEnv, nexusEnv, commandArgs)
 	}
-	return start(withoutKeys(os.Environ(), nexusEnv), nexusEnv, command)
+	start := execHooks.ExecScript
+	if broker != nil {
+		start = devRunSupervisor(execHooks.RunScript)
+	}
+	return start(baseEnv, nexusEnv, command)
+}
+
+// formatDisplayArgs renders argv for the stderr banner without affecting execution.
+func formatDisplayArgs(argv []string) string {
+	parts := make([]string, len(argv))
+	for i, a := range argv {
+		if a == "" || strings.ContainsAny(a, " \t\n\"'") {
+			parts[i] = fmt.Sprintf("%q", a)
+		} else {
+			parts[i] = a
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // devRunResolveTargetScript resolves a named/default script, or synthesizes an ad-hoc script when -- <command> has no run block.
 func devRunResolveTargetScript(cfg projectconfig.Config, scriptArg, commandOverride, serviceOverride string) (string, projectconfig.Script, bool, error) {
 	if scriptArg == "" && commandOverride != "" && (!cfg.HasRunBlock || cfg.DefaultScript == "") {
-		return "", projectconfig.Script{Command: commandOverride, Service: serviceOverride}, false, nil
+		return "", projectconfig.Script{Command: commandOverride, Service: cmp.Or(serviceOverride, cfg.Service)}, false, nil
 	}
 	scriptName, err := devRunResolveScriptName(cfg, scriptArg)
 	if err != nil {
@@ -320,11 +396,14 @@ func withoutKeys(base, extra []string) []string {
 }
 
 // devRunLoadConfig parses .westyx/config, mapping a missing file to an
-// actionable "run setup first" error.
-func devRunLoadConfig(configPath string) (projectconfig.Config, error) {
+// actionable "run setup first" error unless allowMissing is true (ad-hoc run with --service).
+func devRunLoadConfig(configPath string, allowMissing bool) (projectconfig.Config, error) {
 	cfg, err := projectconfig.Parse(configPath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if allowMissing {
+				return projectconfig.Config{}, nil
+			}
 			return projectconfig.Config{}, fmt.Errorf("✗ No .westyx/config found. Run 'westyx dev setup' first")
 		}
 		return projectconfig.Config{}, err
@@ -348,26 +427,43 @@ func devRunResolveScriptName(cfg projectconfig.Config, scriptArg string) (string
 }
 
 // devRunLoadProfile resolves the script's .wx profile path and parses it,
-// returning the parsed file and its path.
-func devRunLoadProfile(env *Env, script projectconfig.Script) (wxfile.File, string, error) {
+// returning the parsed file, its path, and whether a live lookup without a local
+// .wx cache failed due to an unreachable Nexus API.
+func devRunLoadProfile(ctx context.Context, env *Env, runAPI DevRunAPI, scriptName string, script projectconfig.Script) (wxfile.File, string, bool, error) {
 	wxName := ".wx"
 	if script.Profile != "" {
 		wxName = script.Profile + ".wx"
 	}
 	wxPath := filepath.Join(env.CWD, westyxDir, wxName)
 	if _, err := os.Stat(wxPath); os.IsNotExist(err) {
-		return wxfile.File{}, "", fmt.Errorf("✗ Profile %q not found. Run 'westyx dev pull' first", wxName)
+		if script.Profile == "" && scriptName == "" && script.Service != "" && runAPI != nil {
+			svc, svcErr := runAPI.GetService(ctx, script.Service, env.ProjectID, env.Environment)
+			if svcErr == nil {
+				return wxfile.File{
+					Services: []wxfile.Service{{ID: svc.ID, Name: svc.Name, Type: svc.Kind}},
+				}, "", false, nil
+			}
+			if clierror.ExitCode(svcErr) == 2 {
+				return wxfile.File{}, "", false, fmt.Errorf("%s: service %q: %w", devRunSubject(scriptName), script.Service, svcErr)
+			}
+			if clierror.ExitCode(svcErr) == 3 {
+				return wxfile.File{}, "", false, clierror.ErrAuth("✗ Developer credentials expired or missing. Run 'westyx dev setup' to refresh.")
+			}
+			fmt.Fprintf(env.Err, "⚠ Nexus unreachable (%v) and no local .wx cache found - running without injected Nexus values\n", svcErr)
+			return wxfile.File{}, "", true, nil
+		}
+		return wxfile.File{}, "", false, fmt.Errorf("✗ Profile %q not found. Run 'westyx dev pull' first", wxName)
 	}
 	f, err := os.Open(wxPath)
 	if err != nil {
-		return wxfile.File{}, "", err
+		return wxfile.File{}, "", false, err
 	}
 	defer f.Close() //nolint:errcheck
 	wxFile, err := wxfile.Parse(f)
 	if err != nil {
-		return wxfile.File{}, "", err
+		return wxfile.File{}, "", false, err
 	}
-	return wxFile, wxPath, nil
+	return wxFile, wxPath, false, nil
 }
 
 func sortedScriptNames(scripts map[string]projectconfig.Script) []string {

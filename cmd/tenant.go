@@ -19,6 +19,7 @@ var tenantCmd = &cobra.Command{
 var tenantListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List available tenants",
+	Args:  noArgs(""),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		env, err := newEnv(cmd)
 		if err != nil {

@@ -218,6 +218,7 @@ func encodeSecretPayload(raw []byte) (string, string) {
 var secretListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List secrets",
+	Args:  noArgs("use --service <name> to filter by service"),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		env, err := newEnv(cmd)
 		if err != nil {

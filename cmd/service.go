@@ -30,6 +30,7 @@ var serviceCmd = &cobra.Command{
 var serviceListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List services",
+	Args:  noArgs("use --env <name> to filter by environment"),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		env, err := newEnv(cmd)
 		if err != nil {
