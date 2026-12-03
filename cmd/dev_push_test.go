@@ -216,78 +216,103 @@ func newPushHarness(t *testing.T) (*pushHarness, *httptest.Server, *api.Client) 
 		},
 		dir: t.TempDir(),
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/personal-environments/me"):
-			if h.personalEnvCode != http.StatusOK {
-				w.WriteHeader(h.personalEnvCode)
-				if h.personalEnvBody != "" {
-					w.Write([]byte(h.personalEnvBody)) //nolint:errcheck
-				}
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(api.PersonalEnv{ //nolint:errcheck
-				ID: "de-1", ProjectID: "p-uuid", EnvName: h.personalEnvName,
-			})
-
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/services":
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(h.existingServices) //nolint:errcheck
-
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/services":
-			json.NewDecoder(r.Body).Decode(&h.lastServiceReq) //nolint:errcheck
-			h.svcCreated++
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusCreated)
-			json.NewEncoder(w).Encode(map[string]string{"id": h.serviceID, "name": "svc"}) //nolint:errcheck
-
-		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/secrets"):
-			h.secretCreated++
-			w.WriteHeader(http.StatusCreated)
-
-		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/configs"):
-			if h.listConfigsStatus != 0 && h.listConfigsStatus != http.StatusOK {
-				w.WriteHeader(h.listConfigsStatus)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			if h.existingConfigs == nil {
-				w.Write([]byte("[]")) //nolint:errcheck
-			} else {
-				json.NewEncoder(w).Encode(h.existingConfigs) //nolint:errcheck
-			}
-
-		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/configs"):
-			var body map[string]string
-			json.NewDecoder(r.Body).Decode(&body) //nolint:errcheck
-			if h.conflicts[body["key"]] {
-				w.WriteHeader(http.StatusConflict)
-				return
-			}
-			h.configCreated++
-			w.WriteHeader(http.StatusCreated)
-
-		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/configs/"):
-			h.configUpdated++
-			w.WriteHeader(http.StatusOK)
-
-		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/flags"):
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte("[]")) //nolint:errcheck
-
-		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/flags"):
-			h.flagUpserted++
-			w.WriteHeader(http.StatusCreated)
-
-		default:
-			http.NotFound(w, r)
-		}
-	}))
+	srv := httptest.NewServer(http.HandlerFunc(h.serveHTTP))
 	t.Cleanup(srv.Close)
 	client := api.NewClient(srv.URL, srv.Client())
 	return h, srv, client
+}
+
+func (h *pushHarness) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/personal-environments/me") && r.Method == http.MethodGet:
+		h.handlePersonalEnv(w)
+	case r.URL.Path == "/v1/admin/services":
+		h.handleServices(w, r)
+	case strings.Contains(r.URL.Path, "/secrets") && r.Method == http.MethodPost:
+		h.secretCreated++
+		w.WriteHeader(http.StatusCreated)
+	case strings.Contains(r.URL.Path, "/configs"):
+		h.handleConfigs(w, r)
+	case strings.Contains(r.URL.Path, "/flags"):
+		h.handleFlags(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (h *pushHarness) handlePersonalEnv(w http.ResponseWriter) {
+	if h.personalEnvCode != http.StatusOK {
+		w.WriteHeader(h.personalEnvCode)
+		if h.personalEnvBody != "" {
+			w.Write([]byte(h.personalEnvBody)) //nolint:errcheck
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(api.PersonalEnv{ //nolint:errcheck
+		ID: "de-1", ProjectID: "p-uuid", EnvName: h.personalEnvName,
+	})
+}
+
+func (h *pushHarness) handleServices(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodGet {
+		json.NewEncoder(w).Encode(h.existingServices) //nolint:errcheck
+		return
+	}
+	if r.Method == http.MethodPost {
+		json.NewDecoder(r.Body).Decode(&h.lastServiceReq) //nolint:errcheck
+		h.svcCreated++
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]string{"id": h.serviceID, "name": "svc"}) //nolint:errcheck
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (h *pushHarness) handleConfigs(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if h.listConfigsStatus != 0 && h.listConfigsStatus != http.StatusOK {
+			w.WriteHeader(h.listConfigsStatus)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if h.existingConfigs == nil {
+			w.Write([]byte("[]")) //nolint:errcheck
+		} else {
+			json.NewEncoder(w).Encode(h.existingConfigs) //nolint:errcheck
+		}
+	case http.MethodPost:
+		var body map[string]string
+		json.NewDecoder(r.Body).Decode(&body) //nolint:errcheck
+		if h.conflicts[body["key"]] {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		h.configCreated++
+		w.WriteHeader(http.StatusCreated)
+	case http.MethodPatch:
+		h.configUpdated++
+		w.WriteHeader(http.StatusOK)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (h *pushHarness) handleFlags(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("[]")) //nolint:errcheck
+		return
+	}
+	if r.Method == http.MethodPost {
+		h.flagUpserted++
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	http.NotFound(w, r)
 }
 
 func (h *pushHarness) writeWx(t *testing.T, content string) string {
