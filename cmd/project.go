@@ -92,6 +92,19 @@ var projectSetCmd = &cobra.Command{
 	},
 }
 
+var projectAuthModeCmd = &cobra.Command{
+	Use:   "auth-mode <api_key|wif>",
+	Short: "Set the active project's authentication mode",
+	Args:  exactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		return RunProjectAuthMode(cmd.Context(), env, args[0])
+	},
+}
+
 const (
 	usageOverrideTenant = "Override tenant"
 	errNoActiveTenant   = "no active tenant - run 'westyx tenant set <name>' or pass --tenant"
@@ -103,8 +116,40 @@ func init() {
 	projectCreateCmd.Flags().String("tenant", "", usageOverrideTenant)
 	projectCreateCmd.Flags().String("tier", "", "Project tier (optional; server default if omitted)")
 	projectCreateCmd.Flags().Bool("no-default-envs", false, "Create project with 0 environments instead of default develop (Level 4) and prod (Level 1)")
-	projectCmd.AddCommand(projectListCmd, projectCreateCmd, projectSetCmd)
+	projectCmd.AddCommand(projectListCmd, projectCreateCmd, projectSetCmd, projectAuthModeCmd)
 	rootCmd.AddCommand(projectCmd)
+}
+
+// RunProjectAuthMode is the testable entry point for westyx project auth-mode.
+func RunProjectAuthMode(ctx context.Context, env *Env, mode string) error {
+	if env.ProjectID == "" {
+		return clierror.ErrUsage(errNoActiveProject)
+	}
+	if err := validateServiceFormat(env.Format); err != nil {
+		return err
+	}
+	mode = strings.TrimSpace(mode)
+	if mode != "api_key" && mode != "wif" {
+		return clierror.ErrUsage("auth mode must be 'api_key' or 'wif'")
+	}
+	res, err := env.Client.UpdateProjectAuthMode(ctx, env.ProjectID, mode)
+	if err != nil {
+		return fmt.Errorf("✗ %w", err)
+	}
+	if !res.OK {
+		return fmt.Errorf("✗ server rejected auth mode change to %s", mode)
+	}
+	if !env.Quiet {
+		if env.Format == "json" {
+			return json.NewEncoder(env.Out).Encode(res)
+		}
+		if res.NoChange {
+			fmt.Fprintf(env.Out, "✓ Project auth mode is already %s.\n", mode)
+			return nil
+		}
+		fmt.Fprintf(env.Out, "✓ Project auth mode set to %s.\n", mode)
+	}
+	return nil
 }
 
 // RunProjectList is the testable entry point for westyx project list.

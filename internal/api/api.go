@@ -177,7 +177,8 @@ func (c *Client) sendWith(ctx context.Context, hc *http.Client, method, url stri
 	if c.sdkHeader != "" {
 		req.Header.Set(HeaderSDK, c.sdkHeader)
 	}
-	if c.tenantID != "" && strings.HasPrefix(req.URL.Path, "/v1/admin/") && req.URL.Path != "/v1/admin/tenants" {
+	if c.tenantID != "" && strings.HasPrefix(req.URL.Path, "/v1/admin/") &&
+		req.URL.Path != "/v1/admin/tenants" && !strings.HasPrefix(req.URL.Path, "/v1/admin/me/") {
 		req.Header.Set(HeaderTenantID, c.tenantID)
 	}
 	resp, err := hc.Do(req)
@@ -281,6 +282,41 @@ func (p Project) GetName() string { return p.Name }
 // GetTenants returns all tenants the authenticated user has access to.
 func (c *Client) GetTenants(ctx context.Context) ([]Tenant, error) {
 	return doJSONList[Tenant](c, ctx, c.base+"/v1/admin/tenants")
+}
+
+// CreateTenantRequest is the body for POST /v1/admin/me/tenants.
+type CreateTenantRequest struct {
+	Name               string `json:"name"`
+	BillingEmail       string `json:"billing_email,omitempty"`
+	BillingCurrency    string `json:"billing_currency,omitempty"`
+	BillingCountry     string `json:"billing_country,omitempty"`
+	ProceedDespiteSoft bool   `json:"proceed_despite_soft,omitempty"`
+}
+
+// TenantCreated is the response from POST /v1/admin/me/tenants.
+type TenantCreated struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Role            string `json:"tenant_role"`
+	BillingCurrency string `json:"billing_currency,omitempty"`
+}
+
+// CreateTenant creates a new self-serve tenant owned by the authenticated user.
+func (c *Client) CreateTenant(ctx context.Context, req CreateTenantRequest) (TenantCreated, error) {
+	return doJSON[TenantCreated](c, ctx, http.MethodPost, c.base+"/v1/admin/me/tenants", req, http.StatusCreated)
+}
+
+// ProjectAuthModeResult is the response from PATCH /v1/admin/projects/{id}/auth-mode.
+type ProjectAuthModeResult struct {
+	OK              bool `json:"ok"`
+	NoChange        bool `json:"no_change,omitempty"`
+	WIFServiceCount int  `json:"wif_service_count,omitempty"`
+}
+
+// UpdateProjectAuthMode updates a project's default authentication mode ("api_key" or "wif").
+func (c *Client) UpdateProjectAuthMode(ctx context.Context, projectID, authMode string) (ProjectAuthModeResult, error) {
+	endpoint := fmt.Sprintf("%s/v1/admin/projects/%s/auth-mode", c.base, neturl.PathEscape(projectID))
+	return doJSON[ProjectAuthModeResult](c, ctx, http.MethodPatch, endpoint, map[string]string{"auth_mode": authMode}, http.StatusOK)
 }
 
 // GetProjects returns all projects for the given tenant.
