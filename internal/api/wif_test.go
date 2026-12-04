@@ -75,27 +75,36 @@ func TestUpdateProjectAuthMode(t *testing.T) {
 	}
 }
 
+func newTrustPolicyTestServer(t *testing.T, paths *[]string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*paths = append(*paths, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		writeTrustPolicyFixture(w, r)
+	}))
+}
+
+func writeTrustPolicyFixture(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/trust-policies"):
+		json.NewEncoder(w).Encode([]api.TrustPolicy{{ID: "tp-1", Provider: "gcp", Subject: "sub-1"}}) //nolint:errcheck
+	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/trust-policies/tp-1"):
+		json.NewEncoder(w).Encode(api.TrustPolicy{ID: "tp-1", Provider: "gcp", Subject: "sub-1"}) //nolint:errcheck
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/trust-policies"):
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(api.TrustPolicy{ID: "tp-2", Provider: "aws_iam", Subject: "arn:aws:iam::123:role/app"}) //nolint:errcheck
+	case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/trust-policies/tp-1"):
+		json.NewEncoder(w).Encode(api.TrustPolicy{ID: "tp-1", Provider: "gcp", Subject: "sub-updated"}) //nolint:errcheck
+	case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/trust-policies/tp-1"):
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
 func TestTrustPolicyCRUD_ServiceAndProjectScopes(t *testing.T) {
 	var paths []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		paths = append(paths, r.Method+" "+r.URL.Path)
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/trust-policies"):
-			json.NewEncoder(w).Encode([]api.TrustPolicy{{ID: "tp-1", Provider: "gcp", Subject: "sub-1"}}) //nolint:errcheck
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/trust-policies/tp-1"):
-			json.NewEncoder(w).Encode(api.TrustPolicy{ID: "tp-1", Provider: "gcp", Subject: "sub-1"}) //nolint:errcheck
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/trust-policies"):
-			w.WriteHeader(http.StatusCreated)
-			json.NewEncoder(w).Encode(api.TrustPolicy{ID: "tp-2", Provider: "aws_iam", Subject: "arn:aws:iam::123:role/app"}) //nolint:errcheck
-		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/trust-policies/tp-1"):
-			json.NewEncoder(w).Encode(api.TrustPolicy{ID: "tp-1", Provider: "gcp", Subject: "sub-updated"}) //nolint:errcheck
-		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/trust-policies/tp-1"):
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
+	srv := newTrustPolicyTestServer(t, &paths)
 	defer srv.Close()
 
 	c := api.NewClient(srv.URL, srv.Client())
@@ -124,19 +133,23 @@ func TestTrustPolicyCRUD_ServiceAndProjectScopes(t *testing.T) {
 		t.Fatalf("DeleteTrustPolicy: %v", err)
 	}
 
-	want := []string{
+	assertPathsEqual(t, paths, []string{
 		"GET /v1/admin/services/svc-1/trust-policies",
 		"GET /v1/admin/projects/proj-1/trust-policies/tp-1",
 		"POST /v1/admin/services/svc-1/trust-policies",
 		"PATCH /v1/admin/services/svc-1/trust-policies/tp-1",
 		"DELETE /v1/admin/projects/proj-1/trust-policies/tp-1",
-	}
-	if len(paths) != len(want) {
-		t.Fatalf("paths=%v want=%v", paths, want)
+	})
+}
+
+func assertPathsEqual(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("paths=%v want=%v", got, want)
 	}
 	for i := range want {
-		if paths[i] != want[i] {
-			t.Errorf("path[%d]=%q want=%q", i, paths[i], want[i])
+		if got[i] != want[i] {
+			t.Errorf("path[%d]=%q want=%q", i, got[i], want[i])
 		}
 	}
 }
