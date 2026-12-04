@@ -377,3 +377,65 @@ func TestTenantSet_DifferentTenantClearsProjectInWestYXConfig(t *testing.T) {
 		t.Errorf("the previous tenant's project stayed in the workspace: %q", parsed.Project)
 	}
 }
+
+// --- tenant create ---
+
+func TestTenantCreate_TableAndJSON(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/me/tenants" {
+			http.NotFound(w, r)
+			return
+		}
+		json.NewDecoder(r.Body).Decode(&gotBody) //nolint:errcheck
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			"id":               "t-created-1",
+			"name":             gotBody["name"],
+			"tenant_role":      "owner",
+			"billing_currency": "EUR",
+		})
+	}))
+	defer srv.Close()
+
+	client := api.NewClient(srv.URL, srv.Client())
+
+	var out bytes.Buffer
+	env := &cmd.Env{Client: client, Format: "table", Out: &out}
+	err := cmd.RunTenantCreate(context.Background(), env, api.CreateTenantRequest{
+		Name:            "Acme EU",
+		BillingCurrency: "eur",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(out.String(), "✓ Tenant created: Acme EU (t-created-1)") {
+		t.Errorf("unexpected output: %q", out.String())
+	}
+	if gotBody["billing_currency"] != "EUR" {
+		t.Errorf("expected normalized EUR currency, got: %v", gotBody["billing_currency"])
+	}
+
+	out.Reset()
+	env.Format = "json"
+	err = cmd.RunTenantCreate(context.Background(), env, api.CreateTenantRequest{Name: "Acme JSON"})
+	if err != nil {
+		t.Fatalf("unexpected json error: %v", err)
+	}
+	if !strings.Contains(out.String(), `"id":"t-created-1"`) {
+		t.Errorf("unexpected json output: %q", out.String())
+	}
+}
+
+func TestTenantCreate_InvalidCurrencyReturnsErrUsage(t *testing.T) {
+	env := &cmd.Env{Format: "table", Out: &bytes.Buffer{}}
+	err := cmd.RunTenantCreate(context.Background(), env, api.CreateTenantRequest{
+		Name:            "Acme",
+		BillingCurrency: "GBP",
+	})
+	var cliErr *clierror.CLIError
+	if !errors.As(err, &cliErr) || cliErr.Code != 2 {
+		t.Errorf("expected ErrUsage (code 2), got: %v", err)
+	}
+}

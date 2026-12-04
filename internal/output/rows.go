@@ -199,14 +199,19 @@ type ProjectEnvironmentRow struct {
 	Enabled     bool   `json:"enabled"`
 }
 
-func sanitizeTableCell(s string) string {
+// SanitizeText strips control characters (including ANSI escapes) from server-provided text before printing to a terminal.
+func SanitizeText(s string) string {
 	cleaned := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r
 	}, s)
-	cleaned = strings.TrimSpace(cleaned)
+	return strings.TrimSpace(cleaned)
+}
+
+func sanitizeTableCell(s string) string {
+	cleaned := SanitizeText(s)
 	if cleaned == "" {
 		return "-"
 	}
@@ -281,6 +286,33 @@ func WrapProjects(ps []api.Project) []ProjectRow {
 	rows := make([]ProjectRow, len(ps))
 	for i, p := range ps {
 		rows[i] = ProjectRow{Project: p}
+	}
+	return rows
+}
+
+// TrustPolicyRow adapts api.TrustPolicy to the Row interface for table/plain output.
+type TrustPolicyRow struct {
+	api.TrustPolicy
+}
+
+func (r TrustPolicyRow) RowID() string { return r.ID }
+func (r TrustPolicyRow) Plain() string { return r.ID }
+func (r TrustPolicyRow) Cells(_ bool) []string {
+	return []string{
+		sanitizeTableCell(r.ID),
+		sanitizeTableCell(r.Provider),
+		sanitizeTableCell(r.Subject),
+		sanitizeTableCell(r.IssuerURL),
+		sanitizeTableCell(r.Audience),
+		sanitizeTableCell(r.Description),
+	}
+}
+
+// WrapTrustPolicies wraps a slice of api.TrustPolicy into Row-implementing view rows.
+func WrapTrustPolicies(ps []api.TrustPolicy) []TrustPolicyRow {
+	rows := make([]TrustPolicyRow, len(ps))
+	for i, p := range ps {
+		rows[i] = TrustPolicyRow{TrustPolicy: p}
 	}
 	return rows
 }

@@ -436,3 +436,38 @@ func TestProjectCreate_NoTenantReturnsErrUsage(t *testing.T) {
 		t.Errorf("expected ErrUsage (code 2), got: %v", err)
 	}
 }
+
+// --- project auth-mode ---
+
+func TestProjectAuthMode_TableAndJSON(t *testing.T) {
+	var gotMode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch || r.URL.Path != "/v1/admin/projects/proj-1/auth-mode" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]string
+		json.NewDecoder(r.Body).Decode(&body) //nolint:errcheck
+		gotMode = body["auth_mode"]
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"ok": true}) //nolint:errcheck
+	}))
+	defer srv.Close()
+
+	client := api.NewClient(srv.URL, srv.Client())
+	var out bytes.Buffer
+	env := &cmd.Env{Client: client, ProjectID: "proj-1", Format: "table", Out: &out}
+
+	if err := cmd.RunProjectAuthMode(context.Background(), env, "wif"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotMode != "wif" || !strings.Contains(out.String(), "Project auth mode set to wif") {
+		t.Errorf("mode=%q out=%q", gotMode, out.String())
+	}
+
+	err := cmd.RunProjectAuthMode(context.Background(), env, "invalid")
+	var cliErr *clierror.CLIError
+	if !errors.As(err, &cliErr) || cliErr.Code != 2 {
+		t.Errorf("expected ErrUsage (code 2), got: %v", err)
+	}
+}
