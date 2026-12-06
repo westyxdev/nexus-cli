@@ -493,7 +493,7 @@ func formatSharedPermissionError(err error, targetEnv string) error {
 	if errors.As(err, &ce) && ce.Code == 3 {
 		if strings.Contains(ce.Msg, "env_access_read_only") {
 			return clierror.ErrAuth(fmt.Sprintf(
-				"permission denied: your project role cannot write to shared environment %q (check role permissions or allow_develop_access grant): %s",
+				"permission denied: your project role cannot write to shared environment %q (check role permissions, Access Group rules, or JIT access): %s",
 				targetEnv, ce.Msg,
 			))
 		}
