@@ -56,7 +56,9 @@ func mapForbiddenReason(body []byte) string {
 	json.Unmarshal(body, &er) //nolint:errcheck
 	switch er.Error {
 	case "role_insufficient":
-		return "forbidden: your role cannot perform this operation in the target environment (requires manager or higher)"
+		return "forbidden: your role cannot perform this operation in the target environment (requires admin or owner, or an Access Group grant)"
+	case "insufficient_key_scope":
+		return "forbidden: this API key's scope does not permit this operation"
 	case "tier_excludes_flag_writes":
 		return "forbidden: this project's tier does not include feature-flag writes for the target environment"
 	case "addon_required":

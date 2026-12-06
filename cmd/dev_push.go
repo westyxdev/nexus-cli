@@ -92,7 +92,7 @@ func RunDevPush(ctx context.Context, env *Env, wxPath string, overwrite, ask boo
 		if errors.Is(err, api.ErrNoPersonalEnv) {
 			return clierror.ErrAuth(
 				"no personal environment found for your account in this project " +
-					"(only lead_developer, developer, devops, and tester roles get a personal environment). " +
+					"(personal environments require owner, admin, or member role; viewer has no personal environment). " +
 					"'westyx dev push' only writes to your personal environment; " +
 					"to push to a shared environment, use 'westyx push --env <env>'",
 			)

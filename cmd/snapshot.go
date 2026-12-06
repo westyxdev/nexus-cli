@@ -144,7 +144,7 @@ var snapshotDeleteCmd = &cobra.Command{
 }
 
 // RunSnapshotDelete deletes a snapshot after a confirmation gate (skipped
-// with yes=true). Requires manager+ role - enforced server-side.
+// with yes=true). Requires admin+ role - enforced server-side.
 func RunSnapshotDelete(ctx context.Context, env *Env, sapi SnapshotAPI, id string, yes bool) error {
 	if env.ProjectID == "" {
 		return clierror.ErrUsage(errNoActiveProject)

@@ -554,6 +554,7 @@ func TestStatusTransport_403MapsKnownReason(t *testing.T) {
 		want string
 	}{
 		{"role_insufficient", "role"},
+		{"insufficient_key_scope", "scope"},
 		{"tier_excludes_flag_writes", "tier"},
 		{"addon_required", "addon"},
 		{"tenant_access_denied", "tenant"},

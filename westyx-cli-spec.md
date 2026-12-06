@@ -1225,7 +1225,7 @@ Default auto-delete: 7 days (matches platform default). `--auto-delete-days=neve
 
 ### `westyx snapshot delete`
 
-Requires `manager`+ role. Prompts for confirmation unless `--yes`. Returns `204 No Content` on success.
+Requires `admin`+ role. Prompts for confirmation unless `--yes`. Returns `204 No Content` on success.
 
 ### `westyx snapshot diff`
 
@@ -1414,14 +1414,14 @@ westyx service delete <id|name> [--env=<env>] [--yes]
 - `412 security_addon_required` / `412 trust_policies_required` - `--auth-mode=wif` without the project's Security add-on active, or without at least one trust policy
 - `400 frontend_cannot_use_wif` - `--kind=frontend --auth-mode=wif`
 - `400` - a `--description` over 500 characters, or an `--env` the project's tier does not allow
-- `403 insufficient_project_role` - the caller holds no create-capable role on the project (owner, manager, devops, lead_developer and developer are accepted)
+- `403 insufficient_project_role` - the caller holds no create-capable role on the project (owner, admin, and member are accepted)
 - `403 quota_exceeded` - the project tier's per-env or umbrella service cap
 - `404 project_not_found` - also returned when the project belongs to another tenant
 - `409 service_name_exists` - that name is already taken in that environment
 
 ### `westyx service delete <id|name>`
 
-**Implementation:** wraps `DELETE /v1/admin/services/:id`, gated by the existing `Gate()`/`--yes` confirmation helper - the same pattern `snapshot delete` already uses. `<id|name>` resolves through the same rule every `--service` flag uses, with `--env` disambiguating a name that exists in several environments, so the confirmation prompt names the service rather than echoing what was typed. Deletes the service and everything scoped to it (secrets, configs, flags, keys); there is no partial/selective delete the way `snapshot restore` has `--service-ids`. Requires project owner or manager, enforced server-side.
+**Implementation:** wraps `DELETE /v1/admin/services/:id`, gated by the existing `Gate()`/`--yes` confirmation helper - the same pattern `snapshot delete` already uses. `<id|name>` resolves through the same rule every `--service` flag uses, with `--env` disambiguating a name that exists in several environments, so the confirmation prompt names the service rather than echoing what was typed. Deletes the service and everything scoped to it (secrets, configs, flags, keys); there is no partial/selective delete the way `snapshot restore` has `--service-ids`. Requires project owner or admin, enforced server-side.
 
 **Errors surfaced verbatim:**
 - `404` - unknown ID, or the service is already deleted
