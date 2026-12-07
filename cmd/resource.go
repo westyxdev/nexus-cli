@@ -27,12 +27,13 @@ type resourceKind struct {
 	// for the success line ("created", "updated", "set (new version)"). It
 	// depends only on the write seam - a set strategy cannot read.
 	set func(ctx context.Context, w ResourceWriter, svcID string, args ResourceSetArgs) (string, error)
+	del func(ctx context.Context, d ResourceDeleter, svcID, key string, version *int) error
 }
 
 var (
-	secretKind = resourceKind{name: "secret", apiPath: "secrets", masked: true, set: setSecret}
-	configKind = resourceKind{name: "config", apiPath: "configs", masked: false, set: setConfig}
-	flagKind   = resourceKind{name: "flag", apiPath: "flags", masked: false, set: setFlag}
+	secretKind = resourceKind{name: "secret", apiPath: "secrets", masked: true, set: setSecret, del: deleteSecret}
+	configKind = resourceKind{name: "config", apiPath: "configs", masked: false, set: setConfig, del: deleteConfig}
+	flagKind   = resourceKind{name: "flag", apiPath: "flags", masked: false, set: setFlag, del: deleteFlag}
 )
 
 // ResourceReader is the read seam shared by get, list, and service resolution.
@@ -60,6 +61,26 @@ type ResourceWriter interface {
 type ResourceAPI interface {
 	ResourceReader
 	ResourceWriter
+}
+
+// ResourceDeleter is the read+delete seam for resource delete commands.
+type ResourceDeleter interface {
+	ResourceReader
+	DeleteSecret(ctx context.Context, serviceID, key string, version *int) error
+	DeleteConfig(ctx context.Context, serviceID, key string) error
+	DeleteFlag(ctx context.Context, serviceID, key string) error
+}
+
+func deleteSecret(ctx context.Context, d ResourceDeleter, svcID, key string, version *int) error {
+	return d.DeleteSecret(ctx, svcID, key, version)
+}
+
+func deleteConfig(ctx context.Context, d ResourceDeleter, svcID, key string, _ *int) error {
+	return d.DeleteConfig(ctx, svcID, key)
+}
+
+func deleteFlag(ctx context.Context, d ResourceDeleter, svcID, key string, _ *int) error {
+	return d.DeleteFlag(ctx, svcID, key)
 }
 
 // setSecret always creates a new secret version - secrets are versioned, so a
@@ -186,6 +207,100 @@ func RunResourceSet(ctx context.Context, env *Env, rapi ResourceAPI, kind resour
 	}
 	if !env.Quiet {
 		fmt.Fprintf(env.Out, "✓ %s %q %s\n", kind.name, args.Key, outcome)
+	}
+	return nil
+}
+
+// ResourceDeleteArgs identifies a single resource delete target and gate options.
+type ResourceDeleteArgs struct {
+	Key         string
+	Service     string
+	Environment string
+	Version     int
+	Yes         bool
+}
+
+// RunResourceDelete deletes a single secret, config, or flag from a resolved
+// service behind a confirmation gate (refusing non-TTY without --yes).
+func RunResourceDelete(ctx context.Context, env *Env, rapi ResourceDeleter, kind resourceKind, args ResourceDeleteArgs) error {
+	if env.ProjectID == "" {
+		return clierror.ErrUsage(errNoActiveProject)
+	}
+	if err := validateServiceFormat(env.Format); err != nil {
+		return err
+	}
+	if args.Service == "" {
+		return clierror.ErrUsage("--service is required for delete (run 'westyx service list' to see options)")
+	}
+	if args.Version < 0 {
+		return clierror.ErrUsage("--version must be a positive integer")
+	}
+
+	svc, err := rapi.GetService(ctx, args.Service, env.ProjectID, args.Environment)
+	if err != nil {
+		return err
+	}
+
+	prompt := fmt.Sprintf("Delete %s %q from service %s?", kind.name, args.Key, svc.Name)
+	noTTYReason := fmt.Sprintf("Refusing to delete %s %q from service %s without --yes.", kind.name, args.Key, svc.Name)
+	var verPtr *int
+	if kind.name == "secret" && args.Version > 0 {
+		v := args.Version
+		verPtr = &v
+		prompt = fmt.Sprintf("Delete secret %q (version %d) from service %s?", args.Key, v, svc.Name)
+		noTTYReason = fmt.Sprintf("Refusing to delete secret %q (version %d) from service %s without --yes.", args.Key, v, svc.Name)
+	}
+
+	promptOut := env.Out
+	if env.Format == "json" && env.Err != nil {
+		promptOut = env.Err
+	}
+	proceed, gerr := Gate(env.In, promptOut, GateOpts{
+		Yes:         args.Yes,
+		Default:     false,
+		Prompt:      prompt,
+		NoTTYReason: noTTYReason,
+	})
+	if gerr != nil {
+		return gerr
+	}
+	if !proceed {
+		return nil
+	}
+
+	if err := kind.del(ctx, rapi, svc.ID, args.Key, verPtr); err != nil {
+		return fmt.Errorf("✗ %w", err)
+	}
+
+	if !env.Quiet {
+		switch env.Format {
+		case "json":
+			return json.NewEncoder(env.Out).Encode(struct {
+				Kind        string `json:"kind"`
+				Key         string `json:"key"`
+				ServiceID   string `json:"service_id"`
+				Service     string `json:"service"`
+				Environment string `json:"environment,omitempty"`
+				Version     *int   `json:"version,omitempty"`
+				Deleted     bool   `json:"deleted"`
+			}{
+				Kind:        kind.name,
+				Key:         args.Key,
+				ServiceID:   svc.ID,
+				Service:     svc.Name,
+				Environment: svc.Env,
+				Version:     verPtr,
+				Deleted:     true,
+			})
+		case "plain":
+			fmt.Fprintln(env.Out, args.Key)
+		default:
+			if verPtr != nil {
+				fmt.Fprintf(env.Out, "✓ %s %q (version %d) deleted from %s.\n", kind.name, args.Key, *verPtr, svc.Name)
+			} else {
+				fmt.Fprintf(env.Out, "✓ %s %q deleted from %s.\n", kind.name, args.Key, svc.Name)
+			}
+		}
 	}
 	return nil
 }

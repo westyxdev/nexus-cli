@@ -316,3 +316,80 @@ func WrapTrustPolicies(ps []api.TrustPolicy) []TrustPolicyRow {
 	}
 	return rows
 }
+
+// UmbrellaRow adapts a linked umbrella api.Service for `service umbrella list`.
+type UmbrellaRow struct {
+	api.Service
+}
+
+func (r UmbrellaRow) RowID() string { return r.ID }
+func (r UmbrellaRow) Plain() string {
+	if r.Name != "" {
+		return r.Name
+	}
+	return r.ID
+}
+func (r UmbrellaRow) Cells(_ bool) []string {
+	return []string{r.ID, sanitizeTableCell(r.Name), sanitizeTableCell(r.Kind), sanitizeTableCell(r.Env)}
+}
+
+// WrapUmbrellas wraps linked umbrella services into Row-implementing view rows.
+func WrapUmbrellas(ss []api.Service) []UmbrellaRow {
+	rows := make([]UmbrellaRow, len(ss))
+	for i, s := range ss {
+		rows[i] = UmbrellaRow{Service: s}
+	}
+	return rows
+}
+
+// APIKeyRow adapts api.APIKey to the Row interface for table/plain/json output.
+type APIKeyRow struct {
+	api.APIKey
+	ServiceName string `json:"-"`
+}
+
+func (r APIKeyRow) RowID() string { return r.ID }
+func (r APIKeyRow) Plain() string { return r.ID }
+func (r APIKeyRow) Cells(_ bool) []string {
+	target := "-"
+	switch r.Scope {
+	case "service":
+		if r.ServiceName != "" {
+			target = r.ServiceName
+		} else if r.ServiceID != "" {
+			target = r.ServiceID
+		}
+	case "env":
+		if r.Env != nil && *r.Env != "" {
+			target = *r.Env
+		} else if r.DevEnvID != nil && *r.DevEnvID != "" {
+			target = "dev:" + *r.DevEnvID
+		}
+	}
+	expires := "never"
+	if r.ExpiresAt != nil {
+		expires = FormatSnapshotCreated(*r.ExpiresAt)
+	}
+	return []string{
+		r.ID,
+		sanitizeTableCell(r.Name),
+		sanitizeTableCell(r.KeyPrefix),
+		sanitizeTableCell(r.Capability),
+		sanitizeTableCell(r.Scope),
+		sanitizeTableCell(r.KeyScope),
+		sanitizeTableCell(target),
+		expires,
+	}
+}
+
+// WrapAPIKeys wraps api.APIKey items into Row-implementing view rows.
+func WrapAPIKeys(keys []api.APIKey, serviceNames map[string]string) []APIKeyRow {
+	rows := make([]APIKeyRow, len(keys))
+	for i, k := range keys {
+		rows[i] = APIKeyRow{
+			APIKey:      k,
+			ServiceName: serviceNames[k.ServiceID],
+		}
+	}
+	return rows
+}

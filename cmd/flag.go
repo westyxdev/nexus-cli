@@ -56,11 +56,33 @@ var flagListCmd = &cobra.Command{
 	},
 }
 
+var flagDeleteCmd = &cobra.Command{
+	Use:   "delete <key>",
+	Short: "Delete a feature flag",
+	Args:  exactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		service, _ := cmd.Flags().GetString("service")
+		yes, _ := cmd.Flags().GetBool("yes")
+		noticeIfDefaultEnvironmentForArg(env, service)
+		return RunResourceDelete(cmd.Context(), env, env.Client, flagKind, ResourceDeleteArgs{
+			Key:         args[0],
+			Service:     service,
+			Environment: env.Environment,
+			Yes:         yes,
+		})
+	},
+}
+
 func init() {
-	for _, sub := range []*cobra.Command{flagGetCmd, flagSetCmd, flagListCmd} {
+	for _, sub := range []*cobra.Command{flagGetCmd, flagSetCmd, flagListCmd, flagDeleteCmd} {
 		sub.Flags().String("service", "", "Filter by service ID or name")
 		sub.Flags().String("env", "", "Target environment")
 	}
-	flagCmd.AddCommand(flagGetCmd, flagSetCmd, flagListCmd)
+	flagDeleteCmd.Flags().BoolP("yes", "y", false, "Skip the confirmation prompt")
+	flagCmd.AddCommand(flagGetCmd, flagSetCmd, flagListCmd, flagDeleteCmd)
 	rootCmd.AddCommand(flagCmd)
 }

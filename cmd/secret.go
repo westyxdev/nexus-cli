@@ -230,13 +230,41 @@ var secretListCmd = &cobra.Command{
 	},
 }
 
+var secretDeleteCmd = &cobra.Command{
+	Use:   "delete <key>",
+	Short: "Delete a secret (all versions, or a specific --version)",
+	Args:  exactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		service, _ := cmd.Flags().GetString("service")
+		yes, _ := cmd.Flags().GetBool("yes")
+		version, _ := cmd.Flags().GetInt("version")
+		if cmd.Flags().Changed("version") && version <= 0 {
+			return clierror.ErrUsage("--version must be a positive integer")
+		}
+		noticeIfDefaultEnvironmentForArg(env, service)
+		return RunResourceDelete(cmd.Context(), env, env.Client, secretKind, ResourceDeleteArgs{
+			Key:         args[0],
+			Service:     service,
+			Environment: env.Environment,
+			Version:     version,
+			Yes:         yes,
+		})
+	},
+}
+
 func init() {
-	for _, sub := range []*cobra.Command{secretGetCmd, secretSetCmd, secretListCmd} {
+	for _, sub := range []*cobra.Command{secretGetCmd, secretSetCmd, secretListCmd, secretDeleteCmd} {
 		sub.Flags().String("service", "", "Filter by service ID or name")
 		sub.Flags().String("env", "", "Target environment")
 	}
 	secretSetCmd.Flags().String("type", "", "Secret type: text or file (defaults to file with --from-file; omitted preserves existing type on update)")
 	secretSetCmd.Flags().String("from-file", "", "Read secret value from a local file path (or '-' for stdin); defaults --type to file")
-	secretCmd.AddCommand(secretGetCmd, secretSetCmd, secretListCmd)
+	secretDeleteCmd.Flags().BoolP("yes", "y", false, "Skip the confirmation prompt")
+	secretDeleteCmd.Flags().Int("version", 0, "Delete only a specific secret version (default: delete all versions)")
+	secretCmd.AddCommand(secretGetCmd, secretSetCmd, secretListCmd, secretDeleteCmd)
 	rootCmd.AddCommand(secretCmd)
 }

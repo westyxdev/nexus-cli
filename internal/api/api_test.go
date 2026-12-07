@@ -762,3 +762,150 @@ func TestSDKHeader_SentOnAdminAndTokenExchange(t *testing.T) {
 		t.Fatalf("token-exchange X-Nexus-SDK = %q, want cli/0.5.0", gotExchangeHeader)
 	}
 }
+
+func TestDeleteResources_SuccessNotFoundAndConflict(t *testing.T) {
+	t.Parallel()
+	ver2 := 2
+	cases := []struct {
+		name         string
+		call         func(*api.Client) error
+		wantMethod   string
+		wantPath     string
+		wantQuery    string
+		status       int
+		body         map[string]string
+		wantErrIs    string
+		wantConflict bool
+	}{
+		{
+			name:       "delete secret all versions",
+			call:       func(c *api.Client) error { return c.DeleteSecret(context.Background(), "svc-1", "DB_PASS", nil) },
+			wantMethod: http.MethodDelete,
+			wantPath:   "/v1/admin/services/svc-1/secrets/DB_PASS",
+			status:     http.StatusOK,
+		},
+		{
+			name:       "delete secret specific version",
+			call:       func(c *api.Client) error { return c.DeleteSecret(context.Background(), "svc-1", "DB_PASS", &ver2) },
+			wantMethod: http.MethodDelete,
+			wantPath:   "/v1/admin/services/svc-1/secrets/DB_PASS",
+			wantQuery:  "version=2",
+			status:     http.StatusOK,
+		},
+		{
+			name:       "delete config 200",
+			call:       func(c *api.Client) error { return c.DeleteConfig(context.Background(), "svc-1", "APP_PORT") },
+			wantMethod: http.MethodDelete,
+			wantPath:   "/v1/admin/services/svc-1/configs/APP_PORT",
+			status:     http.StatusOK,
+		},
+		{
+			name:       "delete flag 204",
+			call:       func(c *api.Client) error { return c.DeleteFlag(context.Background(), "svc-1", "new_checkout") },
+			wantMethod: http.MethodDelete,
+			wantPath:   "/v1/admin/services/svc-1/flags/new_checkout",
+			status:     http.StatusNoContent,
+		},
+		{
+			name:       "delete config 404 returns ErrNotFound",
+			call:       func(c *api.Client) error { return c.DeleteConfig(context.Background(), "svc-1", "MISSING") },
+			wantMethod: http.MethodDelete,
+			wantPath:   "/v1/admin/services/svc-1/configs/MISSING",
+			status:     http.StatusNotFound,
+			wantErrIs:  "not found",
+		},
+		{
+			name:         "delete secret 409 returns ErrDependencyConflict",
+			call:         func(c *api.Client) error { return c.DeleteSecret(context.Background(), "svc-1", "API_KEY", nil) },
+			wantMethod:   http.MethodDelete,
+			wantPath:     "/v1/admin/services/svc-1/secrets/API_KEY",
+			status:       http.StatusConflict,
+			body:         map[string]string{"error": "dependency_exists"},
+			wantErrIs:    "active config",
+			wantConflict: true,
+		},
+		{
+			name:         "delete flag 409 returns ErrDependencyConflict with message",
+			call:         func(c *api.Client) error { return c.DeleteFlag(context.Background(), "svc-1", "beta_ui") },
+			wantMethod:   http.MethodDelete,
+			wantPath:     "/v1/admin/services/svc-1/flags/beta_ui",
+			status:       http.StatusConflict,
+			body:         map[string]string{"error": "dependency_exists", "message": "referenced by config FEATURE_MAP"},
+			wantErrIs:    "conflict (referenced by config FEATURE_MAP)",
+			wantConflict: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := stubNexus(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != tc.wantMethod || r.URL.Path != tc.wantPath || r.URL.RawQuery != tc.wantQuery {
+					t.Errorf("got %s %s?%s, want %s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery, tc.wantMethod, tc.wantPath, tc.wantQuery)
+				}
+				w.WriteHeader(tc.status)
+				if tc.body != nil {
+					_ = json.NewEncoder(w).Encode(tc.body)
+				}
+			})
+
+			err := tc.call(client)
+			if tc.wantErrIs == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErrIs)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrIs) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErrIs)
+			}
+			var conflict *api.ErrDependencyConflict
+			if tc.wantConflict && !errors.As(err, &conflict) {
+				t.Fatalf("expected *api.ErrDependencyConflict, got %T", err)
+			}
+		})
+	}
+}
+
+func TestUmbrellaLinkUnlinkAndServiceUmbrellaIDs(t *testing.T) {
+	t.Parallel()
+
+	client := stubNexus(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/services/11111111-1111-1111-1111-111111111111":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"11111111-1111-1111-1111-111111111111","name":"payments","kind":"backend","env":"prod","is_umbrella":false,"umbrella_ids":["22222222-2222-2222-2222-222222222222","33333333-3333-3333-3333-333333333333"]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/services/svc-1/umbrellas":
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			if body["umbrella_id"] != "umb-1" {
+				t.Fatalf("umbrella_id = %q, want umb-1", body["umbrella_id"])
+			}
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/admin/services/svc-1/umbrellas/umb-1":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"message":"unlinked"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	svc, err := client.GetService(context.Background(), "11111111-1111-1111-1111-111111111111", "proj-1", "")
+	if err != nil {
+		t.Fatalf("GetService failed: %v", err)
+	}
+	if len(svc.UmbrellaIDs) != 2 || svc.UmbrellaIDs[0] != "22222222-2222-2222-2222-222222222222" {
+		t.Fatalf("UmbrellaIDs = %v", svc.UmbrellaIDs)
+	}
+	if err := client.LinkUmbrella(context.Background(), "svc-1", "umb-1"); err != nil {
+		t.Fatalf("LinkUmbrella failed: %v", err)
+	}
+	if err := client.UnlinkUmbrella(context.Background(), "svc-1", "umb-1"); err != nil {
+		t.Fatalf("UnlinkUmbrella failed: %v", err)
+	}
+}

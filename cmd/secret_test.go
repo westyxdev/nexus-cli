@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,4 +132,112 @@ func TestRunResourceSet_SecretWithMetadata(t *testing.T) {
 	require.Len(t, apiMock.secretCalls, 1)
 	assert.Equal(t, "file", apiMock.secretCalls[0].secretType)
 	assert.Equal(t, map[string]any{"filename": "tls.pem", "encoding": "utf8"}, apiMock.secretCalls[0].metadata)
+}
+
+func TestRunResourceDelete_Secret(t *testing.T) {
+	t.Parallel()
+
+	services := []api.Service{{ID: "svc-1", Name: "api", Env: "prod"}}
+
+	t.Run("requires active project and --service", func(t *testing.T) {
+		t.Parallel()
+		var out bytes.Buffer
+		env := testEnv(&out)
+		env.ProjectID = ""
+		assertExit(t, RunResourceDelete(context.Background(), env, &fakeResourceAPI{}, secretKind, ResourceDeleteArgs{Key: "DB_PASS", Service: "api", Yes: true}), 2)
+
+		env = testEnv(&out)
+		assertExit(t, RunResourceDelete(context.Background(), env, &fakeResourceAPI{}, secretKind, ResourceDeleteArgs{Key: "DB_PASS", Yes: true}), 2)
+	})
+
+	t.Run("refuses non-TTY without --yes", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeResourceAPI{services: services}
+		var out bytes.Buffer
+		env := testEnv(&out)
+		env.In = nil
+
+		assertExit(t, RunResourceDelete(context.Background(), env, f, secretKind, ResourceDeleteArgs{Key: "DB_PASS", Service: "api"}), 2)
+		assert.Empty(t, f.secretDeletes)
+	})
+
+	t.Run("TTY confirm and decline", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeResourceAPI{services: services}
+		var out bytes.Buffer
+		env := testEnv(&out)
+		env.In = strings.NewReader("n\n")
+
+		require.NoError(t, RunResourceDelete(context.Background(), env, f, secretKind, ResourceDeleteArgs{Key: "DB_PASS", Service: "api"}))
+		assert.Empty(t, f.secretDeletes)
+		assert.Contains(t, out.String(), "cancelled")
+
+		out.Reset()
+		env.In = strings.NewReader("y\n")
+		require.NoError(t, RunResourceDelete(context.Background(), env, f, secretKind, ResourceDeleteArgs{Key: "DB_PASS", Service: "api"}))
+		require.Len(t, f.secretDeletes, 1)
+		assert.Nil(t, f.secretDeletes[0].version)
+		assert.Contains(t, out.String(), `✓ secret "DB_PASS" deleted from api.`)
+	})
+
+	t.Run("specific --version with --yes and JSON output", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeResourceAPI{services: services}
+		var out bytes.Buffer
+		env := testEnv(&out)
+		env.Format = "json"
+
+		err := RunResourceDelete(context.Background(), env, f, secretKind, ResourceDeleteArgs{
+			Key: "DB_PASS", Service: "api", Version: 3, Yes: true,
+		})
+		require.NoError(t, err)
+		require.Len(t, f.secretDeletes, 1)
+		require.NotNil(t, f.secretDeletes[0].version)
+		assert.Equal(t, 3, *f.secretDeletes[0].version)
+
+		var got struct {
+			Kind    string `json:"kind"`
+			Key     string `json:"key"`
+			Version int    `json:"version"`
+			Deleted bool   `json:"deleted"`
+		}
+		require.NoError(t, json.Unmarshal(out.Bytes(), &got))
+		assert.Equal(t, "secret", got.Kind)
+		assert.Equal(t, "DB_PASS", got.Key)
+		assert.Equal(t, 3, got.Version)
+		assert.True(t, got.Deleted)
+	})
+
+	t.Run("plain output and negative version validation", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeResourceAPI{services: services}
+		var out bytes.Buffer
+		env := testEnv(&out)
+		env.Format = "plain"
+
+		require.NoError(t, RunResourceDelete(context.Background(), env, f, secretKind, ResourceDeleteArgs{
+			Key: "DB_PASS", Service: "api", Yes: true,
+		}))
+		assert.Equal(t, "DB_PASS\n", out.String())
+
+		assertExit(t, RunResourceDelete(context.Background(), env, f, secretKind, ResourceDeleteArgs{
+			Key: "DB_PASS", Service: "api", Version: -1, Yes: true,
+		}), 2)
+	})
+
+	t.Run("surfaces 409 dependency conflict clearly", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeResourceAPI{
+			services:  services,
+			deleteErr: &api.ErrDependencyConflict{Kind: "secret", Key: "DB_PASS", Detail: "dependency_exists"},
+		}
+		var out bytes.Buffer
+		env := testEnv(&out)
+
+		err := RunResourceDelete(context.Background(), env, f, secretKind, ResourceDeleteArgs{
+			Key: "DB_PASS", Service: "api", Yes: true,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "still referenced by an active config")
+	})
 }
