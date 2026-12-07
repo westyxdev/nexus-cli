@@ -267,15 +267,40 @@ func TestRunKeyCreate(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("quiet still outputs raw_key in table, plain, and json", func(t *testing.T) {
+		t.Parallel()
+		for _, format := range []string{"table", "plain", "json"} {
+			t.Run(format, func(t *testing.T) {
+				t.Parallel()
+				f := &fakeKeyAPI{services: services}
+				var out bytes.Buffer
+				env := testEnv(&out)
+				env.Format = format
+				env.Quiet = true
+
+				require.NoError(t, RunKeyCreate(context.Background(), env, f, KeyCreateOpts{
+					Scope: "project",
+					Name:  "ci-quiet",
+				}))
+				assert.Contains(t, out.String(), "wxs_live_secret_token")
+				if format == "table" {
+					assert.Equal(t, "wxs_live_secret_token\n", out.String())
+				}
+			})
+		}
+	})
 }
 
 func TestRunKeyRevoke(t *testing.T) {
 	t.Parallel()
 	id1 := "11111111-1111-1111-1111-111111111111"
 	id2 := "22222222-2222-2222-2222-222222222222"
+	id3 := "33333333-3333-3333-3333-333333333333"
 	keys := []api.APIKey{
 		{ID: id1, Name: "ci-deploy", KeyPrefix: "wxs_aaaa"},
 		{ID: id2, Name: "ci-reader", KeyPrefix: "wxs_bbbb"},
+		{ID: id3, Name: "", KeyPrefix: "wxs_cccc"},
 	}
 
 	t.Run("refuses non-TTY without --yes", func(t *testing.T) {
@@ -288,19 +313,31 @@ func TestRunKeyRevoke(t *testing.T) {
 		assert.Empty(t, f.revokedIDs)
 	})
 
-	t.Run("ambiguous prefix exits 2", func(t *testing.T) {
+	t.Run("rejects partial name prefix even when unique", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeKeyAPI{keys: []api.APIKey{{ID: id1, Name: "ci-prod", KeyPrefix: "wxs_aaaa"}}}
+		var out bytes.Buffer
+		env := testEnv(&out)
+
+		err := RunKeyRevoke(context.Background(), env, f, "ci", true)
+		assertExit(t, err, 2)
+		assert.Contains(t, err.Error(), "no API key matching")
+		assert.Empty(t, f.revokedIDs)
+	})
+
+	t.Run("ambiguous key_prefix exits 2", func(t *testing.T) {
 		t.Parallel()
 		f := &fakeKeyAPI{keys: keys}
 		var out bytes.Buffer
 		env := testEnv(&out)
 
-		err := RunKeyRevoke(context.Background(), env, f, "ci-", true)
+		err := RunKeyRevoke(context.Background(), env, f, "wxs_", true)
 		assertExit(t, err, 2)
 		assert.Contains(t, err.Error(), "multiple API keys match")
 		assert.Empty(t, f.revokedIDs)
 	})
 
-	t.Run("unambiguous prefix revokes on TTY confirm", func(t *testing.T) {
+	t.Run("unambiguous key_prefix revokes on TTY confirm", func(t *testing.T) {
 		t.Parallel()
 		f := &fakeKeyAPI{keys: keys}
 		var out bytes.Buffer
@@ -310,6 +347,19 @@ func TestRunKeyRevoke(t *testing.T) {
 		require.NoError(t, RunKeyRevoke(context.Background(), env, f, "wxs_bbbb", false))
 		assert.Equal(t, []string{id2}, f.revokedIDs)
 		assert.Contains(t, out.String(), `✓ API key "ci-reader" (wxs_bbbb) revoked.`)
+	})
+
+	t.Run("empty name falls back to key ID cleanly", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeKeyAPI{keys: keys}
+		var out bytes.Buffer
+		env := testEnv(&out)
+		env.In = strings.NewReader("y\n")
+
+		require.NoError(t, RunKeyRevoke(context.Background(), env, f, "wxs_cccc", false))
+		assert.Equal(t, []string{id3}, f.revokedIDs)
+		assert.Contains(t, out.String(), "Revoke API key 33333333-3333-3333-3333-333333333333 (wxs_cccc)?")
+		assert.Contains(t, out.String(), "✓ API key 33333333-3333-3333-3333-333333333333 (wxs_cccc) revoked.")
 	})
 
 	t.Run("exact name with --yes and json output", func(t *testing.T) {

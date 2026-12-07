@@ -59,7 +59,7 @@ func TestRunResourceDelete_Flag(t *testing.T) {
 			yes:       true,
 			deleteErr: &api.ErrDependencyConflict{Kind: "flag", Key: "checkout_v2", Detail: "referenced by config CHECKOUT_MODE"},
 			wantCalls: 1,
-			wantErr:   "referenced by config CHECKOUT_MODE",
+			wantErr:   "conflict (referenced by config CHECKOUT_MODE)",
 		},
 	}
 

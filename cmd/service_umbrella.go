@@ -76,7 +76,11 @@ func RunServiceUmbrellaList(ctx context.Context, env *Env, sapi ServiceUmbrellaA
 			}
 			u, getErr := sapi.GetService(ctx, uid, env.ProjectID, "")
 			if getErr != nil {
-				return getErr
+				if env.Err != nil {
+					fmt.Fprintf(env.Err, "warning: could not resolve umbrella %s: %v\n", uid, getErr)
+				}
+				umbrellas = append(umbrellas, api.Service{ID: uid})
+				continue
 			}
 			umbrellas = append(umbrellas, u)
 		}
@@ -110,7 +114,11 @@ func RunServiceUmbrellaLink(ctx context.Context, env *Env, sapi ServiceUmbrellaA
 	if err != nil {
 		return err
 	}
-	umbrella, err := sapi.GetService(ctx, umbrellaArg, env.ProjectID, envFilter)
+	umbEnv := svc.Env
+	if umbEnv == "" {
+		umbEnv = envFilter
+	}
+	umbrella, err := sapi.GetService(ctx, umbrellaArg, env.ProjectID, umbEnv)
 	if err != nil {
 		return err
 	}
@@ -174,7 +182,11 @@ func RunServiceUmbrellaUnlink(ctx context.Context, env *Env, sapi ServiceUmbrell
 	if err != nil {
 		return err
 	}
-	umbrella, err := sapi.GetService(ctx, umbrellaArg, env.ProjectID, envFilter)
+	umbEnv := svc.Env
+	if umbEnv == "" {
+		umbEnv = envFilter
+	}
+	umbrella, err := sapi.GetService(ctx, umbrellaArg, env.ProjectID, umbEnv)
 	if err != nil {
 		return err
 	}

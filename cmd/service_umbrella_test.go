@@ -114,6 +114,29 @@ func TestRunServiceUmbrellaList(t *testing.T) {
 		require.NoError(t, RunServiceUmbrellaList(context.Background(), env, apiMock, "payments", "prod"))
 		assert.Equal(t, "be-common\ncross-flags\n", out.String())
 	})
+
+	t.Run("missing umbrella ID falls back to ID and warns on stderr", func(t *testing.T) {
+		t.Parallel()
+		missingID := "44444444-4444-4444-4444-444444444444"
+		partialAPI := &fakeServiceUmbrellaAPI{
+			services: apiMock.services,
+			byID: map[string]api.Service{
+				svcID: {
+					ID: svcID, Name: "payments", Kind: "backend", Env: "prod",
+					UmbrellaIDs: []string{umbOwnID, missingID},
+				},
+			},
+		}
+		var out, errBuf bytes.Buffer
+		env := testEnv(&out)
+		env.Err = &errBuf
+		env.Format = "table"
+
+		require.NoError(t, RunServiceUmbrellaList(context.Background(), env, partialAPI, svcID, ""))
+		assert.Contains(t, out.String(), "be-common")
+		assert.Contains(t, out.String(), missingID)
+		assert.Contains(t, errBuf.String(), "warning: could not resolve umbrella "+missingID)
+	})
 }
 
 func TestRunServiceUmbrellaLink(t *testing.T) {
@@ -140,6 +163,30 @@ func TestRunServiceUmbrellaLink(t *testing.T) {
 		assert.Equal(t, "umb-1", f.linkCalls[1].svcID)
 		assert.Equal(t, "umb-2", f.linkCalls[1].umbID)
 		assert.Contains(t, out.String(), "✓ Linked service payments to umbrella be-common (backend).")
+	})
+
+	t.Run("UUID service resolves umbrella in service env despite different envFilter", func(t *testing.T) {
+		t.Parallel()
+		prodSvcUUID := "11111111-1111-1111-1111-111111111111"
+		f := &fakeServiceUmbrellaAPI{
+			services: []api.Service{
+				{ID: "umb-prod", Name: "shared", Kind: "backend", Env: "prod", IsUmbrella: true},
+				{ID: "umb-stg", Name: "shared", Kind: "backend", Env: "staging", IsUmbrella: true},
+			},
+			byID: map[string]api.Service{
+				prodSvcUUID: {ID: prodSvcUUID, Name: "payments", Kind: "backend", Env: "prod"},
+			},
+		}
+		var out bytes.Buffer
+		env := testEnv(&out)
+
+		require.NoError(t, RunServiceUmbrellaLink(context.Background(), env, f, prodSvcUUID, "shared", "staging"))
+		require.Len(t, f.linkCalls, 1)
+		assert.Equal(t, "umb-prod", f.linkCalls[0].umbID)
+
+		require.NoError(t, RunServiceUmbrellaUnlink(context.Background(), env, f, prodSvcUUID, "shared", "staging", true))
+		require.Len(t, f.unlinkCall, 1)
+		assert.Equal(t, "umb-prod", f.unlinkCall[0].umbID)
 	})
 
 	t.Run("rejects non-umbrella target", func(t *testing.T) {

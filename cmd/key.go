@@ -127,17 +127,20 @@ func RunKeyCreate(ctx context.Context, env *Env, kapi KeyAPI, opts KeyCreateOpts
 	if err != nil {
 		return fmt.Errorf("✗ %w", err)
 	}
-	if !env.Quiet {
-		switch env.Format {
-		case "json":
-			return json.NewEncoder(env.Out).Encode(created)
-		case "plain":
+	switch env.Format {
+	case "json":
+		return json.NewEncoder(env.Out).Encode(created)
+	case "plain":
+		fmt.Fprintln(env.Out, created.RawKey)
+		return nil
+	default:
+		if env.Quiet {
 			fmt.Fprintln(env.Out, created.RawKey)
-		default:
-			printAPIKeyCreated(env, created)
+			return nil
 		}
+		printAPIKeyCreated(env, created)
+		return nil
 	}
-	return nil
 }
 
 func buildCreateKeyRequest(ctx context.Context, env *Env, kapi KeyAPI, opts KeyCreateOpts) (api.CreateAPIKeyRequest, error) {
@@ -260,7 +263,7 @@ func RunKeyRevoke(ctx context.Context, env *Env, kapi KeyAPI, keyArg string, yes
 	if env.Format == "json" && env.Err != nil {
 		promptOut = env.Err
 	}
-	label := fmt.Sprintf("%s (%s)", target.Name, target.KeyPrefix)
+	label := formatKeyLabel(target)
 	proceed, gerr := Gate(env.In, promptOut, GateOpts{
 		Yes:         yes,
 		Default:     false,
@@ -294,10 +297,21 @@ func RunKeyRevoke(ctx context.Context, env *Env, kapi KeyAPI, keyArg string, yes
 		case "plain":
 			fmt.Fprintln(env.Out, target.ID)
 		default:
-			fmt.Fprintf(env.Out, "✓ API key %q (%s) revoked.\n", target.Name, target.KeyPrefix)
+			fmt.Fprintf(env.Out, "✓ API key %s revoked.\n", label)
 		}
 	}
 	return nil
+}
+
+func formatKeyLabel(k api.APIKey) string {
+	name := k.ID
+	if k.Name != "" {
+		name = fmt.Sprintf("%q", k.Name)
+	}
+	if k.KeyPrefix != "" {
+		return fmt.Sprintf("%s (%s)", name, k.KeyPrefix)
+	}
+	return name
 }
 
 func resolveAPIKey(arg string, keys []api.APIKey) (api.APIKey, error) {
@@ -327,8 +341,7 @@ func resolveAPIKey(arg string, keys []api.APIKey) (api.APIKey, error) {
 	var prefix []api.APIKey
 	for _, k := range keys {
 		if strings.HasPrefix(strings.ToLower(k.ID), lower) ||
-			strings.HasPrefix(strings.ToLower(k.KeyPrefix), lower) ||
-			strings.HasPrefix(strings.ToLower(k.Name), lower) {
+			strings.HasPrefix(strings.ToLower(k.KeyPrefix), lower) {
 			prefix = append(prefix, k)
 		}
 	}

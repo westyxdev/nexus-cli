@@ -364,10 +364,12 @@ type ErrDependencyConflict struct {
 }
 
 func (e *ErrDependencyConflict) Error() string {
-	if e.Detail != "" {
-		return fmt.Sprintf("cannot delete %s %q: still referenced by an active config (%s)", e.Kind, e.Key, e.Detail)
+	switch e.Detail {
+	case "", "dependency_exists":
+		return fmt.Sprintf("cannot delete %s %q: still referenced by an active config", e.Kind, e.Key)
+	default:
+		return fmt.Sprintf("cannot delete %s %q: conflict (%s)", e.Kind, e.Key, e.Detail)
 	}
-	return fmt.Sprintf("cannot delete %s %q: still referenced by an active config", e.Kind, e.Key)
 }
 
 // NewServiceRequest is the body for POST /v1/admin/services. The optional

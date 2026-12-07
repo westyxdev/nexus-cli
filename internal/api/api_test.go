@@ -773,7 +773,7 @@ func TestDeleteResources_SuccessNotFoundAndConflict(t *testing.T) {
 		wantPath     string
 		wantQuery    string
 		status       int
-		body         string
+		body         map[string]string
 		wantErrIs    string
 		wantConflict bool
 	}{
@@ -820,7 +820,7 @@ func TestDeleteResources_SuccessNotFoundAndConflict(t *testing.T) {
 			wantMethod:   http.MethodDelete,
 			wantPath:     "/v1/admin/services/svc-1/secrets/API_KEY",
 			status:       http.StatusConflict,
-			body:         `{"error":"dependency_exists"}`,
+			body:         map[string]string{"error": "dependency_exists"},
 			wantErrIs:    "active config",
 			wantConflict: true,
 		},
@@ -830,8 +830,8 @@ func TestDeleteResources_SuccessNotFoundAndConflict(t *testing.T) {
 			wantMethod:   http.MethodDelete,
 			wantPath:     "/v1/admin/services/svc-1/flags/beta_ui",
 			status:       http.StatusConflict,
-			body:         `{"error":"dependency_exists","message":"referenced by config FEATURE_MAP"}`,
-			wantErrIs:    "referenced by config FEATURE_MAP",
+			body:         map[string]string{"error": "dependency_exists", "message": "referenced by config FEATURE_MAP"},
+			wantErrIs:    "conflict (referenced by config FEATURE_MAP)",
 			wantConflict: true,
 		},
 	}
@@ -844,8 +844,8 @@ func TestDeleteResources_SuccessNotFoundAndConflict(t *testing.T) {
 					t.Errorf("got %s %s?%s, want %s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery, tc.wantMethod, tc.wantPath, tc.wantQuery)
 				}
 				w.WriteHeader(tc.status)
-				if tc.body != "" {
-					_, _ = w.Write([]byte(tc.body))
+				if tc.body != nil {
+					_ = json.NewEncoder(w).Encode(tc.body)
 				}
 			})
 

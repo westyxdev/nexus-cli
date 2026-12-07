@@ -323,7 +323,12 @@ type UmbrellaRow struct {
 }
 
 func (r UmbrellaRow) RowID() string { return r.ID }
-func (r UmbrellaRow) Plain() string { return r.Name }
+func (r UmbrellaRow) Plain() string {
+	if r.Name != "" {
+		return r.Name
+	}
+	return r.ID
+}
 func (r UmbrellaRow) Cells(_ bool) []string {
 	return []string{r.ID, sanitizeTableCell(r.Name), sanitizeTableCell(r.Kind), sanitizeTableCell(r.Env)}
 }
