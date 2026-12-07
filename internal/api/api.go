@@ -356,6 +356,20 @@ type ErrNotFound struct {
 
 func (e *ErrNotFound) Error() string { return fmt.Sprintf("resource %q not found", e.Key) }
 
+// ErrDependencyConflict is returned when deleting a resource is blocked by an active reference (HTTP 409).
+type ErrDependencyConflict struct {
+	Kind   string
+	Key    string
+	Detail string
+}
+
+func (e *ErrDependencyConflict) Error() string {
+	if e.Detail != "" {
+		return fmt.Sprintf("cannot delete %s %q: still referenced by an active config (%s)", e.Kind, e.Key, e.Detail)
+	}
+	return fmt.Sprintf("cannot delete %s %q: still referenced by an active config", e.Kind, e.Key)
+}
+
 // NewServiceRequest is the body for POST /v1/admin/services. The optional
 // fields are omitted when empty so the server applies its own defaults
 // (environment: the tier's first allowed one; auth_mode: api_key).
@@ -396,6 +410,91 @@ func (c *Client) DeleteService(ctx context.Context, serviceID string) error {
 		return statusError(resp)
 	}
 	return nil
+}
+
+// LinkUmbrella links serviceID to umbrellaID (own-kind umbrella or shared Cross umbrella).
+func (c *Client) LinkUmbrella(ctx context.Context, serviceID, umbrellaID string) error {
+	endpoint := fmt.Sprintf("%s/v1/admin/services/%s/umbrellas", c.base, neturl.PathEscape(serviceID))
+	resp, err := c.send(ctx, http.MethodPost, endpoint, map[string]string{"umbrella_id": umbrellaID})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	switch resp.StatusCode {
+	case http.StatusCreated, http.StatusOK, http.StatusNoContent:
+		return nil
+	default:
+		return statusError(resp)
+	}
+}
+
+// UnlinkUmbrella removes the link between serviceID and umbrellaID.
+func (c *Client) UnlinkUmbrella(ctx context.Context, serviceID, umbrellaID string) error {
+	endpoint := fmt.Sprintf("%s/v1/admin/services/%s/umbrellas/%s",
+		c.base, neturl.PathEscape(serviceID), neturl.PathEscape(umbrellaID))
+	resp, err := c.send(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusNoContent:
+		return nil
+	default:
+		return statusError(resp)
+	}
+}
+
+// DeleteSecret deletes a secret key (all versions when version is nil or <= 0, or a specific version).
+func (c *Client) DeleteSecret(ctx context.Context, serviceID, key string, version *int) error {
+	endpoint := fmt.Sprintf("%s/v1/admin/services/%s/secrets/%s",
+		c.base, neturl.PathEscape(serviceID), neturl.PathEscape(key))
+	if version != nil && *version > 0 {
+		endpoint += "?version=" + strconv.Itoa(*version)
+	}
+	return c.deleteResource(ctx, "secret", endpoint, key)
+}
+
+// DeleteConfig deletes a service-owned configuration key.
+func (c *Client) DeleteConfig(ctx context.Context, serviceID, key string) error {
+	endpoint := fmt.Sprintf("%s/v1/admin/services/%s/configs/%s",
+		c.base, neturl.PathEscape(serviceID), neturl.PathEscape(key))
+	return c.deleteResource(ctx, "config", endpoint, key)
+}
+
+// DeleteFlag deletes a service-owned feature flag key.
+func (c *Client) DeleteFlag(ctx context.Context, serviceID, key string) error {
+	endpoint := fmt.Sprintf("%s/v1/admin/services/%s/flags/%s",
+		c.base, neturl.PathEscape(serviceID), neturl.PathEscape(key))
+	return c.deleteResource(ctx, "flag", endpoint, key)
+}
+
+func (c *Client) deleteResource(ctx context.Context, kind, endpoint, key string) error {
+	resp, err := c.send(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusNoContent:
+		return nil
+	case http.StatusNotFound:
+		return &ErrNotFound{Key: key}
+	case http.StatusConflict:
+		body, _ := io.ReadAll(resp.Body)
+		var er struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		json.Unmarshal(body, &er) //nolint:errcheck
+		detail := er.Message
+		if detail == "" {
+			detail = er.Error
+		}
+		return &ErrDependencyConflict{Kind: kind, Key: key, Detail: detail}
+	default:
+		return statusError(resp)
+	}
 }
 
 // CreateSecret creates a new secret version for serviceID, omitting type so the server preserves any existing secret type on rotation.
@@ -542,13 +641,14 @@ func (c *Client) postResource(ctx context.Context, url, key string, body any) er
 
 // Service is a deployable unit within a project.
 type Service struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Kind       string `json:"kind"`
-	Slug       string `json:"slug"`
-	Endpoint   string `json:"endpoint"`
-	IsUmbrella bool   `json:"is_umbrella"`
-	Env        string `json:"env"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Kind        string   `json:"kind"`
+	Slug        string   `json:"slug"`
+	Endpoint    string   `json:"endpoint"`
+	IsUmbrella  bool     `json:"is_umbrella"`
+	UmbrellaIDs []string `json:"umbrella_ids,omitempty"`
+	Env         string   `json:"env"`
 }
 
 func (s Service) GetID() string   { return s.ID }

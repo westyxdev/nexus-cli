@@ -24,6 +24,26 @@ westyx dev setup
 westyx dev run -- npm run dev
 ```
 
+## Common commands
+
+```bash
+# Secrets, configs, and feature flags (including delete with --yes for CI)
+westyx secret set DB_PASS s3cr3t --service api --env staging
+westyx secret delete DB_PASS --service api --env staging --yes
+westyx config delete APP_PORT --service api --env staging --yes
+westyx flag delete checkout_v2 --service web --env prod --yes
+
+# Service umbrella linking
+westyx service umbrella list api --env staging
+westyx service umbrella link api shared-backend --env staging
+westyx service umbrella unlink api shared-backend --env staging --yes
+
+# API keys (raw key is printed once on create; -f plain emits the raw key)
+westyx key list
+westyx key create --scope service --service api --env staging --key-scope read --name ci-ro -f plain
+westyx key revoke ci-ro --yes
+```
+
 ## Building from source
 
 ```bash

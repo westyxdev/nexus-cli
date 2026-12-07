@@ -22,6 +22,11 @@ type writeCall struct {
 	metadata          map[string]any
 }
 
+type deleteCall struct {
+	svcID, key string
+	version    *int
+}
+
 type fakeResourceAPI struct {
 	services  []api.Service
 	resources map[string][]api.Resource
@@ -33,6 +38,12 @@ type fakeResourceAPI struct {
 	flagCalls       []writeCall
 	existingConfigs map[string]bool // keys that exist on the server; UpdateConfig succeeds for them
 	flagExists      bool            // when true, UpsertFlag reports updated (created=false)
+
+	// delete recording + error knobs
+	secretDeletes []deleteCall
+	configDeletes []deleteCall
+	flagDeletes   []deleteCall
+	deleteErr     error
 }
 
 // byEnvironment mirrors the real server's ?env= filter: environment == ""
@@ -106,6 +117,21 @@ func (f *fakeResourceAPI) UpdateConfigJSON(_ context.Context, svcID, key string,
 func (f *fakeResourceAPI) UpsertFlag(_ context.Context, svcID, key string, enabled bool) (bool, error) {
 	f.flagCalls = append(f.flagCalls, writeCall{svcID: svcID, key: key, enabled: enabled})
 	return !f.flagExists, nil
+}
+
+func (f *fakeResourceAPI) DeleteSecret(_ context.Context, svcID, key string, version *int) error {
+	f.secretDeletes = append(f.secretDeletes, deleteCall{svcID: svcID, key: key, version: version})
+	return f.deleteErr
+}
+
+func (f *fakeResourceAPI) DeleteConfig(_ context.Context, svcID, key string) error {
+	f.configDeletes = append(f.configDeletes, deleteCall{svcID: svcID, key: key})
+	return f.deleteErr
+}
+
+func (f *fakeResourceAPI) DeleteFlag(_ context.Context, svcID, key string) error {
+	f.flagDeletes = append(f.flagDeletes, deleteCall{svcID: svcID, key: key})
+	return f.deleteErr
 }
 
 func assertExit(t *testing.T, err error, code int) {

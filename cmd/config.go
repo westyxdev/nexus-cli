@@ -57,12 +57,34 @@ var configListCmd = &cobra.Command{
 	},
 }
 
+var configDeleteCmd = &cobra.Command{
+	Use:   "delete <key>",
+	Short: "Delete a config",
+	Args:  exactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		env, err := newEnv(cmd)
+		if err != nil {
+			return err
+		}
+		service, _ := cmd.Flags().GetString("service")
+		yes, _ := cmd.Flags().GetBool("yes")
+		noticeIfDefaultEnvironmentForArg(env, service)
+		return RunResourceDelete(cmd.Context(), env, env.Client, configKind, ResourceDeleteArgs{
+			Key:         args[0],
+			Service:     service,
+			Environment: env.Environment,
+			Yes:         yes,
+		})
+	},
+}
+
 func init() {
-	for _, sub := range []*cobra.Command{configGetCmd, configSetCmd, configListCmd} {
+	for _, sub := range []*cobra.Command{configGetCmd, configSetCmd, configListCmd, configDeleteCmd} {
 		sub.Flags().String("service", "", "Filter by service ID or name")
 		sub.Flags().String("env", "", "Target environment")
 	}
 	configSetCmd.Flags().Bool("json", false, "Parse value as raw JSON (number, boolean, object, array, null) instead of a string")
-	configCmd.AddCommand(configGetCmd, configSetCmd, configListCmd)
+	configDeleteCmd.Flags().BoolP("yes", "y", false, "Skip the confirmation prompt")
+	configCmd.AddCommand(configGetCmd, configSetCmd, configListCmd, configDeleteCmd)
 	rootCmd.AddCommand(configCmd)
 }
