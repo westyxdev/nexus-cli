@@ -850,23 +850,28 @@ func TestDeleteResources_SuccessNotFoundAndConflict(t *testing.T) {
 			})
 
 			err := tc.call(client)
-			if tc.wantErrIs == "" {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatalf("expected error containing %q, got nil", tc.wantErrIs)
-			}
-			if !strings.Contains(err.Error(), tc.wantErrIs) {
-				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErrIs)
-			}
-			var conflict *api.ErrDependencyConflict
-			if tc.wantConflict && !errors.As(err, &conflict) {
-				t.Fatalf("expected *api.ErrDependencyConflict, got %T", err)
-			}
+			assertDeleteResourceError(t, err, tc.wantErrIs, tc.wantConflict)
 		})
+	}
+}
+
+func assertDeleteResourceError(t *testing.T, err error, wantErrIs string, wantConflict bool) {
+	t.Helper()
+	if wantErrIs == "" {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatalf("expected error containing %q, got nil", wantErrIs)
+	}
+	if !strings.Contains(err.Error(), wantErrIs) {
+		t.Fatalf("error %q does not contain %q", err.Error(), wantErrIs)
+	}
+	var conflict *api.ErrDependencyConflict
+	if wantConflict && !errors.As(err, &conflict) {
+		t.Fatalf("expected *api.ErrDependencyConflict, got %T", err)
 	}
 }
 

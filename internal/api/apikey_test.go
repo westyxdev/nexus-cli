@@ -43,62 +43,61 @@ func TestListAPIKeys(t *testing.T) {
 	})
 }
 
-func TestCreateAPIKey(t *testing.T) {
+func TestCreateAPIKey_Success(t *testing.T) {
 	t.Parallel()
-
-	t.Run("sends request and decodes 201 raw_key", func(t *testing.T) {
-		t.Parallel()
-		client := stubNexus(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/projects/proj-1/keys" {
-				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
-			}
-			var got api.CreateAPIKeyRequest
-			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
-				t.Fatalf("decode body: %v", err)
-			}
-			if got.Scope != "service" || got.Capability != "backend" || got.KeyScope != "write" || got.ServiceID != "svc-1" || got.Name != "deploy" {
-				t.Fatalf("unexpected request body: %+v", got)
-			}
-			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"raw_key":"wxs_secret_plaintext","id":"k-2","capability":"backend","scope":"service","key_scope":"write","name":"deploy","key_prefix":"wxs_secr","created_at":"2026-12-07T10:00:00Z","expires_at":null}`))
-		})
-
-		created, err := client.CreateAPIKey(context.Background(), "proj-1", api.CreateAPIKeyRequest{
-			Scope:      "service",
-			Capability: "backend",
-			KeyScope:   "write",
-			ServiceID:  "svc-1",
-			Name:       "deploy",
-		})
-		if err != nil {
-			t.Fatalf("CreateAPIKey failed: %v", err)
+	client := stubNexus(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/projects/proj-1/keys" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		}
-		if created.RawKey != "wxs_secret_plaintext" || created.ID != "k-2" || created.KeyScope != "write" {
-			t.Fatalf("unexpected created response: %+v", created)
+		var got api.CreateAPIKeyRequest
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatalf("decode body: %v", err)
 		}
+		if got.Scope != "service" || got.Capability != "backend" || got.KeyScope != "write" {
+			t.Fatalf("unexpected request scope/cap/key_scope: %+v", got)
+		}
+		if got.ServiceID != "svc-1" || got.Name != "deploy" {
+			t.Fatalf("unexpected request service/name: %+v", got)
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"raw_key":"wxs_secret_plaintext","id":"k-2","capability":"backend","scope":"service","key_scope":"write","name":"deploy","key_prefix":"wxs_secr","created_at":"2026-12-07T10:00:00Z","expires_at":null}`))
 	})
 
-	t.Run("409 duplicate name surfaces server error", func(t *testing.T) {
-		t.Parallel()
-		client := stubNexus(t, func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`{"error":"key_name_taken"}`))
-		})
-		_, err := client.CreateAPIKey(context.Background(), "proj-1", api.CreateAPIKeyRequest{Scope: "project", Name: "dup"})
-		if err == nil || !strings.Contains(err.Error(), "key_name_taken") {
-			t.Fatalf("expected key_name_taken error, got %v", err)
-		}
+	created, err := client.CreateAPIKey(context.Background(), "proj-1", api.CreateAPIKeyRequest{
+		Scope:      "service",
+		Capability: "backend",
+		KeyScope:   "write",
+		ServiceID:  "svc-1",
+		Name:       "deploy",
 	})
+	if err != nil {
+		t.Fatalf("CreateAPIKey failed: %v", err)
+	}
+	if created.RawKey != "wxs_secret_plaintext" || created.ID != "k-2" || created.KeyScope != "write" {
+		t.Fatalf("unexpected created response: %+v", created)
+	}
+}
 
-	t.Run("403 returns ErrAuth", func(t *testing.T) {
-		t.Parallel()
-		client := stubNexus(t, func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"error":"insufficient_role_for_scope"}`))
-		})
-		_, err := client.CreateAPIKey(context.Background(), "proj-1", api.CreateAPIKeyRequest{Scope: "project"})
-		assertErrAuth(t, err)
+func TestCreateAPIKey_Conflict(t *testing.T) {
+	t.Parallel()
+	client := stubNexus(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"key_name_taken"}`))
 	})
+	_, err := client.CreateAPIKey(context.Background(), "proj-1", api.CreateAPIKeyRequest{Scope: "project", Name: "dup"})
+	if err == nil || !strings.Contains(err.Error(), "key_name_taken") {
+		t.Fatalf("expected key_name_taken error, got %v", err)
+	}
+}
+
+func TestCreateAPIKey_Forbidden(t *testing.T) {
+	t.Parallel()
+	client := stubNexus(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"insufficient_role_for_scope"}`))
+	})
+	_, err := client.CreateAPIKey(context.Background(), "proj-1", api.CreateAPIKeyRequest{Scope: "project"})
+	assertErrAuth(t, err)
 }
 
 func TestRevokeAPIKey(t *testing.T) {
