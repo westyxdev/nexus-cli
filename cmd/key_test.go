@@ -254,42 +254,51 @@ func TestRunKeyCreate(t *testing.T) {
 			is.Equal(tc.wantKeyScope, sent.KeyScope)
 			is.Equal(tc.wantServiceID, sent.ServiceID)
 			is.Equal(tc.wantEnv, sent.Env)
+			assertKeyCreateOutput(t, tc.format, out.String(), tc.wantRawPrinted)
+		})
+	}
+}
 
-			if tc.format == "plain" {
-				is.Equal("wxs_live_secret_token\n", out.String())
-			} else if tc.format == "json" {
-				var created api.APIKeyCreated
-				req.NoError(json.Unmarshal(out.Bytes(), &created))
-				is.Equal("wxs_live_secret_token", created.RawKey)
-			} else if tc.wantRawPrinted {
-				is.Contains(out.String(), "wxs_live_secret_token")
-				is.Contains(out.String(), "will not be shown again")
+func assertKeyCreateOutput(t *testing.T, format, raw string, wantRawPrinted bool) {
+	t.Helper()
+	req := require.New(t)
+	is := assert.New(t)
+	switch format {
+	case "plain":
+		is.Equal("wxs_live_secret_token\n", raw)
+	case "json":
+		var created api.APIKeyCreated
+		req.NoError(json.Unmarshal([]byte(raw), &created))
+		is.Equal("wxs_live_secret_token", created.RawKey)
+	default:
+		if wantRawPrinted {
+			is.Contains(raw, "wxs_live_secret_token")
+			is.Contains(raw, "will not be shown again")
+		}
+	}
+}
+
+func TestRunKeyCreate_QuietOutputsRawKey(t *testing.T) {
+	t.Parallel()
+	for _, format := range []string{"table", "plain", "json"} {
+		t.Run(format, func(t *testing.T) {
+			t.Parallel()
+			f := &fakeKeyAPI{}
+			var out bytes.Buffer
+			env := testEnv(&out)
+			env.Format = format
+			env.Quiet = true
+
+			require.NoError(t, RunKeyCreate(context.Background(), env, f, KeyCreateOpts{
+				Scope: "project",
+				Name:  "ci-quiet",
+			}))
+			assert.Contains(t, out.String(), "wxs_live_secret_token")
+			if format == "table" {
+				assert.Equal(t, "wxs_live_secret_token\n", out.String())
 			}
 		})
 	}
-
-	t.Run("quiet still outputs raw_key in table, plain, and json", func(t *testing.T) {
-		t.Parallel()
-		for _, format := range []string{"table", "plain", "json"} {
-			t.Run(format, func(t *testing.T) {
-				t.Parallel()
-				f := &fakeKeyAPI{services: services}
-				var out bytes.Buffer
-				env := testEnv(&out)
-				env.Format = format
-				env.Quiet = true
-
-				require.NoError(t, RunKeyCreate(context.Background(), env, f, KeyCreateOpts{
-					Scope: "project",
-					Name:  "ci-quiet",
-				}))
-				assert.Contains(t, out.String(), "wxs_live_secret_token")
-				if format == "table" {
-					assert.Equal(t, "wxs_live_secret_token\n", out.String())
-				}
-			})
-		}
-	})
 }
 
 func TestRunKeyRevoke(t *testing.T) {
