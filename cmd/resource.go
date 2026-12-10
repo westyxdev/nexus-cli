@@ -224,6 +224,51 @@ type ResourceDeleteArgs struct {
 	Yes         bool
 }
 
+func resolveDeleteService(rapi ResourceDeleter, service string) (string, error) {
+	if service != "" {
+		return service, nil
+	}
+	if _, isSingle := rapi.(singleResourceGetter); isSingle {
+		return "wif-service", nil
+	}
+	return "", clierror.ErrUsage("--service is required for delete (run 'westyx service list' to see options)")
+}
+
+func renderDeleteResult(env *Env, kind resourceKind, key string, svc api.Service, verPtr *int) error {
+	if env.Quiet {
+		return nil
+	}
+	switch env.Format {
+	case "json":
+		return json.NewEncoder(env.Out).Encode(struct {
+			Kind        string `json:"kind"`
+			Key         string `json:"key"`
+			ServiceID   string `json:"service_id"`
+			Service     string `json:"service"`
+			Environment string `json:"environment,omitempty"`
+			Version     *int   `json:"version,omitempty"`
+			Deleted     bool   `json:"deleted"`
+		}{
+			Kind:        kind.name,
+			Key:         key,
+			ServiceID:   svc.ID,
+			Service:     svc.Name,
+			Environment: svc.Env,
+			Version:     verPtr,
+			Deleted:     true,
+		})
+	case "plain":
+		fmt.Fprintln(env.Out, key)
+	default:
+		if verPtr != nil {
+			fmt.Fprintf(env.Out, "✓ %s %q (version %d) deleted from %s.\n", kind.name, key, *verPtr, svc.Name)
+		} else {
+			fmt.Fprintf(env.Out, "✓ %s %q deleted from %s.\n", kind.name, key, svc.Name)
+		}
+	}
+	return nil
+}
+
 // RunResourceDelete deletes a single secret, config, or flag from a resolved
 // service behind a confirmation gate (refusing non-TTY without --yes).
 func RunResourceDelete(ctx context.Context, env *Env, rapi ResourceDeleter, kind resourceKind, args ResourceDeleteArgs) error {
@@ -233,13 +278,11 @@ func RunResourceDelete(ctx context.Context, env *Env, rapi ResourceDeleter, kind
 	if err := validateServiceFormat(env.Format); err != nil {
 		return err
 	}
-	if args.Service == "" {
-		if _, isSingle := rapi.(singleResourceGetter); isSingle {
-			args.Service = "wif-service"
-		} else {
-			return clierror.ErrUsage("--service is required for delete (run 'westyx service list' to see options)")
-		}
+	svcArg, err := resolveDeleteService(rapi, args.Service)
+	if err != nil {
+		return err
 	}
+	args.Service = svcArg
 	if args.Version < 0 {
 		return clierror.ErrUsage("--version must be a positive integer")
 	}
@@ -269,48 +312,14 @@ func RunResourceDelete(ctx context.Context, env *Env, rapi ResourceDeleter, kind
 		Prompt:      prompt,
 		NoTTYReason: noTTYReason,
 	})
-	if gerr != nil {
+	if gerr != nil || !proceed {
 		return gerr
-	}
-	if !proceed {
-		return nil
 	}
 
 	if err := kind.del(ctx, rapi, svc.ID, args.Key, verPtr); err != nil {
 		return fmt.Errorf("✗ %w", err)
 	}
-
-	if !env.Quiet {
-		switch env.Format {
-		case "json":
-			return json.NewEncoder(env.Out).Encode(struct {
-				Kind        string `json:"kind"`
-				Key         string `json:"key"`
-				ServiceID   string `json:"service_id"`
-				Service     string `json:"service"`
-				Environment string `json:"environment,omitempty"`
-				Version     *int   `json:"version,omitempty"`
-				Deleted     bool   `json:"deleted"`
-			}{
-				Kind:        kind.name,
-				Key:         args.Key,
-				ServiceID:   svc.ID,
-				Service:     svc.Name,
-				Environment: svc.Env,
-				Version:     verPtr,
-				Deleted:     true,
-			})
-		case "plain":
-			fmt.Fprintln(env.Out, args.Key)
-		default:
-			if verPtr != nil {
-				fmt.Fprintf(env.Out, "✓ %s %q (version %d) deleted from %s.\n", kind.name, args.Key, *verPtr, svc.Name)
-			} else {
-				fmt.Fprintf(env.Out, "✓ %s %q deleted from %s.\n", kind.name, args.Key, svc.Name)
-			}
-		}
-	}
-	return nil
+	return renderDeleteResult(env, kind, args.Key, svc, verPtr)
 }
 
 // resolveTargetServices returns the services a verb should operate over: the
@@ -373,6 +382,44 @@ type singleResourceGetter interface {
 	GetResource(ctx context.Context, serviceID, kindPath, key string) (api.Resource, error)
 }
 
+func findSingleResourceMatches(ctx context.Context, getter singleResourceGetter, targets []api.Service, kind resourceKind, key string) ([]api.Resource, []string, error) {
+	var matches []api.Resource
+	var matchedServices []string
+	for _, svc := range targets {
+		r, gErr := getter.GetResource(ctx, svc.ID, kind.apiPath, key)
+		if gErr != nil {
+			var nf *api.ErrNotFound
+			if errors.As(gErr, &nf) {
+				continue
+			}
+			return nil, nil, gErr
+		}
+		r.Environment = svc.Env
+		matches = append(matches, r)
+		matchedServices = append(matchedServices, svc.Name)
+	}
+	return matches, matchedServices, nil
+}
+
+func findListedResourceMatches(ctx context.Context, rapi ResourceReader, targets []api.Service, kind resourceKind, key string) ([]api.Resource, []string, error) {
+	var matches []api.Resource
+	var matchedServices []string
+	for _, svc := range targets {
+		res, err := rapi.ListResources(ctx, svc.ID, kind.apiPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, r := range res {
+			if r.Kind == kind.name && r.Key == key {
+				r.Environment = svc.Env
+				matches = append(matches, r)
+				matchedServices = append(matchedServices, svc.Name)
+			}
+		}
+	}
+	return matches, matchedServices, nil
+}
+
 // RunResourceGet reads a single value of the given kind. Without a service it
 // fans out across the project's services; a key present in more than one
 // service is an ambiguity error (exit 2). Reads are online-only (ADR-0010).
@@ -385,33 +432,12 @@ func RunResourceGet(ctx context.Context, env *Env, rapi ResourceReader, kind res
 	var matches []api.Resource
 	var matchedServices []string
 	if getter, ok := rapi.(singleResourceGetter); ok {
-		for _, svc := range targets {
-			r, gErr := getter.GetResource(ctx, svc.ID, kind.apiPath, key)
-			if gErr != nil {
-				var nf *api.ErrNotFound
-				if errors.As(gErr, &nf) {
-					continue
-				}
-				return gErr
-			}
-			r.Environment = svc.Env
-			matches = append(matches, r)
-			matchedServices = append(matchedServices, svc.Name)
-		}
+		matches, matchedServices, err = findSingleResourceMatches(ctx, getter, targets, kind, key)
 	} else {
-		for _, svc := range targets {
-			res, err := rapi.ListResources(ctx, svc.ID, kind.apiPath)
-			if err != nil {
-				return err
-			}
-			for _, r := range res {
-				if r.Kind == kind.name && r.Key == key {
-					r.Environment = svc.Env
-					matches = append(matches, r)
-					matchedServices = append(matchedServices, svc.Name)
-				}
-			}
-		}
+		matches, matchedServices, err = findListedResourceMatches(ctx, rapi, targets, kind, key)
+	}
+	if err != nil {
+		return err
 	}
 
 	switch len(matches) {

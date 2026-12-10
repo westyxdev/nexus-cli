@@ -15,6 +15,11 @@ import (
 	"github.com/westyxdev/nexus-cli/internal/clierror"
 )
 
+const (
+	syntheticServiceID = "wif-service"
+	configsPathPrefix  = "/v1/configs/"
+)
+
 // ServiceClient talks directly to a single service's Data API (<service-url>/v1/...)
 // using a short-lived WIF session Bearer token, satisfying the CLI resource seams.
 type ServiceClient struct {
@@ -72,7 +77,7 @@ func NewAPIKeyServiceClient(serviceURL, apiKey string, hc *http.Client) *Service
 
 func (c *ServiceClient) syntheticService() api.Service {
 	return api.Service{
-		ID:   "wif-service",
+		ID:   syntheticServiceID,
 		Name: c.serviceName,
 		Kind: c.serviceKind,
 	}
@@ -83,7 +88,7 @@ func (c *ServiceClient) ListServices(_ context.Context, _, _ string) ([]api.Serv
 }
 
 func (c *ServiceClient) GetService(_ context.Context, idOrName, _, _ string) (api.Service, error) {
-	if idOrName != "" && idOrName != "wif-service" && idOrName != c.serviceName {
+	if idOrName != "" && idOrName != syntheticServiceID && idOrName != c.serviceName {
 		return api.Service{}, clierror.ErrUsage(fmt.Sprintf("in CI/CD WIF mode, target service is fixed by WESTYX_SERVICE_URL (%s); omit --service or pass %q", c.serviceName, c.serviceName))
 	}
 	return c.syntheticService(), nil
@@ -145,7 +150,7 @@ func (c *ServiceClient) GetResource(ctx context.Context, _, kindPath, key string
 		if err := json.Unmarshal(raw, &detail); err != nil {
 			return api.Resource{}, fmt.Errorf("decode secret %q: %w", key, err)
 		}
-		return api.Resource{Kind: "secret", Key: key, Value: detail.Value, Source: detail.Source, ServiceID: "wif-service"}, nil
+		return api.Resource{Kind: "secret", Key: key, Value: detail.Value, Source: detail.Source, ServiceID: syntheticServiceID}, nil
 	case "configs":
 		var detail struct {
 			Key    string          `json:"key"`
@@ -155,7 +160,7 @@ func (c *ServiceClient) GetResource(ctx context.Context, _, kindPath, key string
 		if err := json.Unmarshal(raw, &detail); err != nil {
 			return api.Resource{}, fmt.Errorf("decode config %q: %w", key, err)
 		}
-		return api.Resource{Kind: "config", Key: key, Value: formatJSONValue(detail.Value), Source: detail.Source, ServiceID: "wif-service"}, nil
+		return api.Resource{Kind: "config", Key: key, Value: formatJSONValue(detail.Value), Source: detail.Source, ServiceID: syntheticServiceID}, nil
 	case "flags":
 		var detail struct {
 			Key       string `json:"key"`
@@ -166,7 +171,7 @@ func (c *ServiceClient) GetResource(ctx context.Context, _, kindPath, key string
 			return api.Resource{}, fmt.Errorf("decode flag %q: %w", key, err)
 		}
 		enabled := detail.IsEnabled
-		return api.Resource{Kind: "flag", Key: key, IsEnabled: &enabled, Value: fmt.Sprintf("%t", enabled), Source: detail.Source, ServiceID: "wif-service"}, nil
+		return api.Resource{Kind: "flag", Key: key, IsEnabled: &enabled, Value: fmt.Sprintf("%t", enabled), Source: detail.Source, ServiceID: syntheticServiceID}, nil
 	default:
 		return api.Resource{}, fmt.Errorf("unsupported resource kind %q", kindPath)
 	}
@@ -206,7 +211,7 @@ func (c *ServiceClient) listSecretsWithValues(ctx context.Context, listRaw []byt
 			Kind:      "secret",
 			Key:       m.Key,
 			Source:    m.Source,
-			ServiceID: "wif-service",
+			ServiceID: syntheticServiceID,
 		}
 		gResp, gRaw, gErr := c.do(ctx, http.MethodGet, "/v1/secrets/"+url.PathEscape(m.Key), nil)
 		if gErr != nil {
@@ -245,12 +250,12 @@ func (c *ServiceClient) listConfigsWithValues(ctx context.Context, listRaw []byt
 			Kind:      "config",
 			Key:       m.Key,
 			Source:    m.Source,
-			ServiceID: "wif-service",
+			ServiceID: syntheticServiceID,
 		}
 		if len(m.Value) > 0 {
 			r.Value = formatJSONValue(m.Value)
 		} else {
-			gResp, gRaw, gErr := c.do(ctx, http.MethodGet, "/v1/configs/"+url.PathEscape(m.Key), nil)
+			gResp, gRaw, gErr := c.do(ctx, http.MethodGet, configsPathPrefix+url.PathEscape(m.Key), nil)
 			if gErr != nil {
 				return nil, fmt.Errorf("fetch config %q: %w", m.Key, gErr)
 			}
@@ -288,7 +293,7 @@ func parseFlagResources(raw []byte) ([]api.Resource, error) {
 			IsEnabled: &enabled,
 			Value:     fmt.Sprintf("%t", f.IsEnabled),
 			Source:    f.Source,
-			ServiceID: "wif-service",
+			ServiceID: syntheticServiceID,
 		})
 	}
 	return out, nil
@@ -345,7 +350,7 @@ func (c *ServiceClient) UpdateConfig(ctx context.Context, serviceID, key, value 
 }
 
 func (c *ServiceClient) UpdateConfigJSON(ctx context.Context, _, key string, value json.RawMessage) error {
-	resp, raw, err := c.do(ctx, http.MethodPut, "/v1/configs/"+url.PathEscape(key), map[string]any{"value": value})
+	resp, raw, err := c.do(ctx, http.MethodPut, configsPathPrefix+url.PathEscape(key), map[string]any{"value": value})
 	if err != nil {
 		return err
 	}
@@ -381,7 +386,7 @@ func (c *ServiceClient) DeleteSecret(ctx context.Context, _, key string, version
 }
 
 func (c *ServiceClient) DeleteConfig(ctx context.Context, _, key string) error {
-	resp, raw, err := c.do(ctx, http.MethodDelete, "/v1/configs/"+url.PathEscape(key), nil)
+	resp, raw, err := c.do(ctx, http.MethodDelete, configsPathPrefix+url.PathEscape(key), nil)
 	if err != nil {
 		return err
 	}
