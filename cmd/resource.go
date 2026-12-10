@@ -195,7 +195,11 @@ func RunResourceSet(ctx context.Context, env *Env, rapi ResourceAPI, kind resour
 		return clierror.ErrUsage(errNoActiveProject)
 	}
 	if args.Service == "" {
-		return clierror.ErrUsage("--service is required for set (run 'westyx dev pull' or list services to see options)")
+		if _, isSingle := rapi.(singleResourceGetter); isSingle {
+			args.Service = "wif-service"
+		} else {
+			return clierror.ErrUsage("--service is required for set (run 'westyx dev pull' or list services to see options)")
+		}
 	}
 	svc, err := rapi.GetService(ctx, args.Service, env.ProjectID, args.Environment)
 	if err != nil {
@@ -230,7 +234,11 @@ func RunResourceDelete(ctx context.Context, env *Env, rapi ResourceDeleter, kind
 		return err
 	}
 	if args.Service == "" {
-		return clierror.ErrUsage("--service is required for delete (run 'westyx service list' to see options)")
+		if _, isSingle := rapi.(singleResourceGetter); isSingle {
+			args.Service = "wif-service"
+		} else {
+			return clierror.ErrUsage("--service is required for delete (run 'westyx service list' to see options)")
+		}
 	}
 	if args.Version < 0 {
 		return clierror.ErrUsage("--version must be a positive integer")
@@ -359,6 +367,12 @@ func RunResourceList(ctx context.Context, env *Env, rapi ResourceReader, kind re
 	return output.Print(env.Out, "SERVICE\tENVIRONMENT\tKEY\tVALUE", rows, env.Format, "")
 }
 
+// singleResourceGetter is implemented by CI/CD WIF ServiceClient so single-key reads
+// fetch only the requested key rather than listing and downloading every secret.
+type singleResourceGetter interface {
+	GetResource(ctx context.Context, serviceID, kindPath, key string) (api.Resource, error)
+}
+
 // RunResourceGet reads a single value of the given kind. Without a service it
 // fans out across the project's services; a key present in more than one
 // service is an ambiguity error (exit 2). Reads are online-only (ADR-0010).
@@ -370,16 +384,32 @@ func RunResourceGet(ctx context.Context, env *Env, rapi ResourceReader, kind res
 
 	var matches []api.Resource
 	var matchedServices []string
-	for _, svc := range targets {
-		res, err := rapi.ListResources(ctx, svc.ID, kind.apiPath)
-		if err != nil {
-			return err
+	if getter, ok := rapi.(singleResourceGetter); ok {
+		for _, svc := range targets {
+			r, gErr := getter.GetResource(ctx, svc.ID, kind.apiPath, key)
+			if gErr != nil {
+				var nf *api.ErrNotFound
+				if errors.As(gErr, &nf) {
+					continue
+				}
+				return gErr
+			}
+			r.Environment = svc.Env
+			matches = append(matches, r)
+			matchedServices = append(matchedServices, svc.Name)
 		}
-		for _, r := range res {
-			if r.Kind == kind.name && r.Key == key {
-				r.Environment = svc.Env
-				matches = append(matches, r)
-				matchedServices = append(matchedServices, svc.Name)
+	} else {
+		for _, svc := range targets {
+			res, err := rapi.ListResources(ctx, svc.ID, kind.apiPath)
+			if err != nil {
+				return err
+			}
+			for _, r := range res {
+				if r.Kind == kind.name && r.Key == key {
+					r.Environment = svc.Env
+					matches = append(matches, r)
+					matchedServices = append(matchedServices, svc.Name)
+				}
 			}
 		}
 	}

@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/westyxdev/nexus-cli/internal/api"
+	"github.com/westyxdev/nexus-cli/internal/ciwif"
 	"github.com/westyxdev/nexus-cli/internal/clierror"
 	"github.com/westyxdev/nexus-cli/internal/output"
 )
@@ -35,28 +37,33 @@ type TrustPolicyTarget struct {
 
 // TrustPolicyCreateOpts holds the inputs for creating a trust policy.
 type TrustPolicyCreateOpts struct {
-	Target      TrustPolicyTarget
-	Provider    string
-	IssuerURL   string
-	Audience    string
-	Subject     string
-	Claims      []string
-	Description string
+	Target           TrustPolicyTarget
+	Provider         string
+	Preset           string
+	IssuerURL        string
+	Audience         string
+	Subject          string
+	Claims           []string
+	PermissionScope  string
+	EnvironmentScope string
+	Description      string
 }
 
 // TrustPolicyUpdateOpts holds the inputs for patching a trust policy.
 type TrustPolicyUpdateOpts struct {
-	Target         TrustPolicyTarget
-	PolicyID       string
-	Provider       string
-	IssuerURL      string
-	Audience       string
-	Subject        string
-	Claims         []string
-	HasClaims      bool
-	ClearClaims    bool
-	Description    string
-	HasDescription bool
+	Target           TrustPolicyTarget
+	PolicyID         string
+	Provider         string
+	IssuerURL        string
+	Audience         string
+	Subject          string
+	Claims           []string
+	HasClaims        bool
+	ClearClaims      bool
+	PermissionScope  string
+	EnvironmentScope string
+	Description      string
+	HasDescription   bool
 }
 
 var wifCmd = &cobra.Command{
@@ -108,19 +115,25 @@ var wifTrustPolicyCreateCmd = &cobra.Command{
 			return err
 		}
 		provider, _ := cmd.Flags().GetString("provider")
+		preset, _ := cmd.Flags().GetString("preset")
 		issuer, _ := cmd.Flags().GetString("issuer")
 		audience, _ := cmd.Flags().GetString("audience")
 		subject, _ := cmd.Flags().GetString("subject")
 		claims, _ := cmd.Flags().GetStringArray("claims")
+		permScope, _ := cmd.Flags().GetString("permission-scope")
+		envScope, _ := cmd.Flags().GetString("env-scope")
 		description, _ := cmd.Flags().GetString("description")
 		return RunTrustPolicyCreate(cmd.Context(), env, env.Client, TrustPolicyCreateOpts{
-			Target:      readTrustPolicyTarget(cmd, env),
-			Provider:    provider,
-			IssuerURL:   issuer,
-			Audience:    audience,
-			Subject:     subject,
-			Claims:      claims,
-			Description: description,
+			Target:           readTrustPolicyTarget(cmd, env),
+			Provider:         provider,
+			Preset:           preset,
+			IssuerURL:        issuer,
+			Audience:         audience,
+			Subject:          subject,
+			Claims:           claims,
+			PermissionScope:  permScope,
+			EnvironmentScope: envScope,
+			Description:      description,
 		})
 	},
 }
@@ -140,19 +153,23 @@ var wifTrustPolicyUpdateCmd = &cobra.Command{
 		subject, _ := cmd.Flags().GetString("subject")
 		claims, _ := cmd.Flags().GetStringArray("claims")
 		clearClaims, _ := cmd.Flags().GetBool("clear-claims")
+		permScope, _ := cmd.Flags().GetString("permission-scope")
+		envScope, _ := cmd.Flags().GetString("env-scope")
 		description, _ := cmd.Flags().GetString("description")
 		return RunTrustPolicyUpdate(cmd.Context(), env, env.Client, TrustPolicyUpdateOpts{
-			Target:         readTrustPolicyTarget(cmd, env),
-			PolicyID:       args[0],
-			Provider:       provider,
-			IssuerURL:      issuer,
-			Audience:       audience,
-			Subject:        subject,
-			Claims:         claims,
-			HasClaims:      cmd.Flags().Changed("claims"),
-			ClearClaims:    clearClaims,
-			Description:    description,
-			HasDescription: cmd.Flags().Changed("description"),
+			Target:           readTrustPolicyTarget(cmd, env),
+			PolicyID:         args[0],
+			Provider:         provider,
+			IssuerURL:        issuer,
+			Audience:         audience,
+			Subject:          subject,
+			Claims:           claims,
+			HasClaims:        cmd.Flags().Changed("claims"),
+			ClearClaims:      clearClaims,
+			PermissionScope:  permScope,
+			EnvironmentScope: envScope,
+			Description:      description,
+			HasDescription:   cmd.Flags().Changed("description"),
 		})
 	},
 }
@@ -270,9 +287,15 @@ func RunTrustPolicyCreate(ctx context.Context, env *Env, tapi TrustPolicyAPI, op
 		return err
 	}
 	opts.Provider = strings.TrimSpace(opts.Provider)
+	opts.Preset = strings.ToLower(strings.TrimSpace(opts.Preset))
 	opts.IssuerURL = strings.TrimSpace(opts.IssuerURL)
 	opts.Audience = strings.TrimSpace(opts.Audience)
 	opts.Subject = strings.TrimSpace(opts.Subject)
+	opts.PermissionScope = strings.TrimSpace(opts.PermissionScope)
+	opts.EnvironmentScope = strings.TrimSpace(opts.EnvironmentScope)
+	if err := applyTrustPolicyPreset(&opts); err != nil {
+		return err
+	}
 	if err := validateTrustPolicyCreateOpts(opts); err != nil {
 		return err
 	}
@@ -285,10 +308,12 @@ func RunTrustPolicyCreate(ctx context.Context, env *Env, tapi TrustPolicyAPI, op
 		return err
 	}
 	req := api.TrustPolicyRequest{
-		Provider:  opts.Provider,
-		IssuerURL: opts.IssuerURL,
-		Audience:  opts.Audience,
-		Subject:   opts.Subject,
+		Provider:         opts.Provider,
+		IssuerURL:        opts.IssuerURL,
+		Audience:         opts.Audience,
+		Subject:          opts.Subject,
+		PermissionScope:  opts.PermissionScope,
+		EnvironmentScope: opts.EnvironmentScope,
 	}
 	if claims != nil {
 		req.ClaimsConstraint = &claims
@@ -317,11 +342,67 @@ func RunTrustPolicyCreate(ctx context.Context, env *Env, tapi TrustPolicyAPI, op
 	return nil
 }
 
+func applyTrustPolicyPreset(opts *TrustPolicyCreateOpts) error {
+	if opts.Preset == "" {
+		return nil
+	}
+	if opts.Provider == "" {
+		opts.Provider = "oidc"
+	} else if opts.Provider != "oidc" {
+		return clierror.ErrUsage("--preset can only be used with --provider oidc")
+	}
+	switch opts.Preset {
+	case "github":
+		if opts.IssuerURL == "" {
+			opts.IssuerURL = "https://token.actions.githubusercontent.com"
+		}
+		if opts.Audience == "" {
+			opts.Audience = ciwif.DefaultAudience
+		}
+	case "gitlab":
+		if opts.IssuerURL == "" {
+			opts.IssuerURL = "https://gitlab.com"
+		}
+		if opts.Audience == "" {
+			opts.Audience = ciwif.DefaultAudience
+		}
+	case "azure":
+		if opts.Audience == "" {
+			opts.Audience = ciwif.DefaultAudience
+		}
+	case "circleci":
+		// CircleCI issuer and audience depend on org ID; caller supplies --issuer and --audience.
+	default:
+		return clierror.ErrUsage(fmt.Sprintf("invalid --preset %q: must be one of github, gitlab, azure, circleci", opts.Preset))
+	}
+	return nil
+}
+
+func validatePermissionScope(scope string) error {
+	if scope == "" || scope == "read" || scope == "write" {
+		return nil
+	}
+	return clierror.ErrUsage(fmt.Sprintf("invalid --permission-scope %q: must be read or write", scope))
+}
+
+func validateEnvironmentScope(scope string) error {
+	if scope == "" || scope == "non_prod" || scope == "prod" || scope == "all" {
+		return nil
+	}
+	return clierror.ErrUsage(fmt.Sprintf("invalid --env-scope %q: must be non_prod, prod, or all", scope))
+}
+
 func validateTrustPolicyCreateOpts(opts TrustPolicyCreateOpts) error {
 	if opts.Provider == "" {
 		return clierror.ErrUsage("--provider is required")
 	}
 	if err := validateTrustPolicyProvider(opts.Provider); err != nil {
+		return err
+	}
+	if err := validatePermissionScope(opts.PermissionScope); err != nil {
+		return err
+	}
+	if err := validateEnvironmentScope(opts.EnvironmentScope); err != nil {
 		return err
 	}
 	if opts.Subject == "" {
@@ -369,15 +450,23 @@ func buildTrustPolicyUpdateRequest(opts TrustPolicyUpdateOpts) (api.TrustPolicyR
 		return api.TrustPolicyRequest{}, clierror.ErrUsage("--claims and --clear-claims are mutually exclusive")
 	}
 	req := api.TrustPolicyRequest{
-		Provider:  strings.TrimSpace(opts.Provider),
-		IssuerURL: strings.TrimSpace(opts.IssuerURL),
-		Audience:  strings.TrimSpace(opts.Audience),
-		Subject:   strings.TrimSpace(opts.Subject),
+		Provider:         strings.TrimSpace(opts.Provider),
+		IssuerURL:        strings.TrimSpace(opts.IssuerURL),
+		Audience:         strings.TrimSpace(opts.Audience),
+		Subject:          strings.TrimSpace(opts.Subject),
+		PermissionScope:  strings.TrimSpace(opts.PermissionScope),
+		EnvironmentScope: strings.TrimSpace(opts.EnvironmentScope),
 	}
 	if req.Provider != "" {
 		if err := validateTrustPolicyProvider(req.Provider); err != nil {
 			return api.TrustPolicyRequest{}, err
 		}
+	}
+	if err := validatePermissionScope(req.PermissionScope); err != nil {
+		return api.TrustPolicyRequest{}, err
+	}
+	if err := validateEnvironmentScope(req.EnvironmentScope); err != nil {
+		return api.TrustPolicyRequest{}, err
 	}
 	if opts.ClearClaims {
 		empty := map[string]any{}
@@ -394,7 +483,7 @@ func buildTrustPolicyUpdateRequest(opts TrustPolicyUpdateOpts) (api.TrustPolicyR
 		req.Description = &desc
 	}
 	if req.Provider == "" && req.IssuerURL == "" && req.Audience == "" && req.Subject == "" &&
-		req.ClaimsConstraint == nil && req.Description == nil {
+		req.PermissionScope == "" && req.EnvironmentScope == "" && req.ClaimsConstraint == nil && req.Description == nil {
 		return api.TrustPolicyRequest{}, clierror.ErrUsage("specify at least one field to update")
 	}
 	return req, nil
@@ -456,8 +545,40 @@ func printTrustPolicy(env *Env, heading string, p api.TrustPolicy) {
 	if p.Audience != "" {
 		fmt.Fprintf(env.Out, "  Audience:  %s\n", output.SanitizeText(p.Audience))
 	}
+	if p.PermissionScope != "" {
+		fmt.Fprintf(env.Out, "  PermScope: %s\n", output.SanitizeText(p.PermissionScope))
+	}
+	if p.EnvironmentScope != "" && p.Scope == "project" {
+		fmt.Fprintf(env.Out, "  EnvScope:  %s\n", output.SanitizeText(p.EnvironmentScope))
+	}
 	if p.Description != "" {
 		fmt.Fprintf(env.Out, "  Desc:      %s\n", output.SanitizeText(p.Description))
+	}
+}
+
+var wifTokenCmd = &cobra.Command{
+	Use:   "token",
+	Short: "Exchange a CI/CD OIDC JWT for a short-lived Nexus WIF session token",
+	Args:  noArgs(""),
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		serviceURL, _ := cmd.Flags().GetString("service-url")
+		oidcToken, _ := cmd.Flags().GetString("oidc-token")
+		audience, _ := cmd.Flags().GetString("audience")
+		return runWIFToken(cmd.Context(), cmd, serviceURL, oidcToken, audience)
+	},
+}
+
+func renderWIFTokenOutput(w io.Writer, format string, res ciwif.ExchangeResult) error {
+	switch format {
+	case "plain":
+		_, err := fmt.Fprintln(w, res.SessionToken)
+		return err
+	case "json":
+		return json.NewEncoder(w).Encode(res)
+	default:
+		_, err := fmt.Fprintf(w, "Session token minted (provider=%s, scope=%s, expires_in=%ds)\n%s\n",
+			res.WIFProvider, res.Scope, res.ExpiresIn, res.SessionToken)
+		return err
 	}
 }
 
@@ -473,6 +594,8 @@ func bindTrustPolicyWriteFlags(cmd *cobra.Command) {
 	cmd.Flags().String("audience", "", "Expected OIDC audience claim (not used for aws_iam)")
 	cmd.Flags().String("subject", "", "Expected subject claim or AWS IAM role ARN")
 	cmd.Flags().StringArray("claims", nil, "Additional flat claim constraint as key=value (repeatable)")
+	cmd.Flags().String("permission-scope", "", "WIF session permission scope: read or write (defaults to read for oidc)")
+	cmd.Flags().String("env-scope", "", "Project-scope environment sensitivity bound: non_prod, prod, or all (defaults to non_prod for project-scope oidc)")
 	cmd.Flags().String("description", "", "Human-readable description")
 }
 
@@ -487,9 +610,14 @@ func init() {
 		bindTrustPolicyScopeFlags(c)
 	}
 	bindTrustPolicyWriteFlags(wifTrustPolicyCreateCmd)
+	wifTrustPolicyCreateCmd.Flags().String("preset", "", "CI/CD OIDC preset: github, gitlab, azure, or circleci")
 	bindTrustPolicyWriteFlags(wifTrustPolicyUpdateCmd)
 	wifTrustPolicyUpdateCmd.Flags().Bool("clear-claims", false, "Clear all claim constraints on the trust policy")
 	wifTrustPolicyDeleteCmd.Flags().Bool("yes", false, "Skip the confirmation prompt")
+
+	wifTokenCmd.Flags().String("service-url", "", "Target service endpoint URL (or set WESTYX_SERVICE_URL)")
+	wifTokenCmd.Flags().String("oidc-token", "", "Explicit upstream OIDC JWT (defaults to auto-detected CI/CD OIDC token)")
+	wifTokenCmd.Flags().String("audience", "", "Audience for GitHub Actions OIDC token request (default: westyx-nexus)")
 
 	wifTrustPolicyCmd.AddCommand(
 		wifTrustPolicyListCmd,
@@ -498,6 +626,6 @@ func init() {
 		wifTrustPolicyUpdateCmd,
 		wifTrustPolicyDeleteCmd,
 	)
-	wifCmd.AddCommand(wifTrustPolicyCmd)
+	wifCmd.AddCommand(wifTrustPolicyCmd, wifTokenCmd)
 	rootCmd.AddCommand(wifCmd)
 }
