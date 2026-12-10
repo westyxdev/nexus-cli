@@ -22,6 +22,7 @@ const (
 	DefaultAudience = "westyx-nexus"
 
 	maxResponseBytes = 1 << 20 // 1 MiB
+	mimeJSON         = "application/json"
 )
 
 // EnvLookup resolves an environment variable; defaults to os.LookupEnv.
@@ -37,6 +38,37 @@ type ExchangeResult struct {
 	Scope        string `json:"scope,omitempty"`
 }
 
+func resolveAudience(audience string, lookup EnvLookup) string {
+	if trimmed := strings.TrimSpace(audience); trimmed != "" {
+		return trimmed
+	}
+	if v, ok := lookup("WESTYX_WIF_AUDIENCE"); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return DefaultAudience
+}
+
+func readOIDCTokenFile(path string) (string, error) {
+	raw, err := os.ReadFile(strings.TrimSpace(path))
+	if err != nil {
+		return "", fmt.Errorf("read WESTYX_OIDC_TOKEN_FILE: %w", err)
+	}
+	tok := strings.TrimSpace(string(raw))
+	if tok == "" {
+		return "", errors.New("WESTYX_OIDC_TOKEN_FILE is empty")
+	}
+	return tok, nil
+}
+
+func lookupFirstEnv(lookup EnvLookup, keys ...string) (string, string, bool) {
+	for _, k := range keys {
+		if v, ok := lookup(k); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v), k, true
+		}
+	}
+	return "", "", false
+}
+
 // DetectOIDCToken discovers a CI/CD or workload OIDC JWT from the environment without interactive login.
 // Priority: WESTYX_OIDC_TOKEN -> WESTYX_OIDC_TOKEN_FILE -> GitHub Actions -> CircleCI -> Bitbucket.
 // Note: Default Kubernetes SA tokens are never read implicitly; set WESTYX_OIDC_TOKEN_FILE to an audience-bound projected token path.
@@ -47,25 +79,15 @@ func DetectOIDCToken(ctx context.Context, hc *http.Client, audience string, look
 	if hc == nil {
 		hc = &http.Client{Timeout: 15 * time.Second}
 	}
-	if strings.TrimSpace(audience) == "" {
-		if v, ok := lookup("WESTYX_WIF_AUDIENCE"); ok && strings.TrimSpace(v) != "" {
-			audience = strings.TrimSpace(v)
-		} else {
-			audience = DefaultAudience
-		}
-	}
+	audience = resolveAudience(audience, lookup)
 
-	if v, ok := lookup("WESTYX_OIDC_TOKEN"); ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v), "WESTYX_OIDC_TOKEN", nil
+	if tok, src, ok := lookupFirstEnv(lookup, "WESTYX_OIDC_TOKEN"); ok {
+		return tok, src, nil
 	}
 	if p, ok := lookup("WESTYX_OIDC_TOKEN_FILE"); ok && strings.TrimSpace(p) != "" {
-		raw, readErr := os.ReadFile(strings.TrimSpace(p))
+		tok, readErr := readOIDCTokenFile(p)
 		if readErr != nil {
-			return "", "", fmt.Errorf("read WESTYX_OIDC_TOKEN_FILE: %w", readErr)
-		}
-		tok := strings.TrimSpace(string(raw))
-		if tok == "" {
-			return "", "", errors.New("WESTYX_OIDC_TOKEN_FILE is empty")
+			return "", "", readErr
 		}
 		return tok, "WESTYX_OIDC_TOKEN_FILE", nil
 	}
@@ -80,14 +102,8 @@ func DetectOIDCToken(ctx context.Context, hc *http.Client, audience string, look
 		return tok, "github_actions", nil
 	}
 
-	if v, ok := lookup("CIRCLE_OIDC_TOKEN_V2"); ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v), "CIRCLE_OIDC_TOKEN_V2", nil
-	}
-	if v, ok := lookup("CIRCLE_OIDC_TOKEN"); ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v), "CIRCLE_OIDC_TOKEN", nil
-	}
-	if v, ok := lookup("BITBUCKET_STEP_OIDC_TOKEN"); ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v), "BITBUCKET_STEP_OIDC_TOKEN", nil
+	if tok, src, ok := lookupFirstEnv(lookup, "CIRCLE_OIDC_TOKEN_V2", "CIRCLE_OIDC_TOKEN", "BITBUCKET_STEP_OIDC_TOKEN"); ok {
+		return tok, src, nil
 	}
 
 	return "", "", clierror.ErrAuth("no CI/CD OIDC token detected: auto-detection supports GitHub Actions, CircleCI, and Bitbucket; for GitLab CI, Azure Pipelines, or Kubernetes/Argo Workflows set WESTYX_OIDC_TOKEN or WESTYX_OIDC_TOKEN_FILE")
@@ -109,7 +125,7 @@ func fetchGitHubActionsOIDCToken(ctx context.Context, hc *http.Client, reqURL, b
 		return "", fmt.Errorf("build github oidc request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", mimeJSON)
 
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -181,8 +197,8 @@ func ExchangeToken(ctx context.Context, hc *http.Client, serviceURL, oidcToken s
 	if err != nil {
 		return ExchangeResult{}, fmt.Errorf("build token-exchange request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", mimeJSON)
+	req.Header.Set("Accept", mimeJSON)
 
 	resp, err := hc.Do(req)
 	if err != nil {

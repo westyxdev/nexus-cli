@@ -105,6 +105,11 @@ var wifTrustPolicyGetCmd = &cobra.Command{
 	},
 }
 
+const (
+	flagPermissionScope = "permission-scope"
+	flagEnvScope        = "env-scope"
+)
+
 var wifTrustPolicyCreateCmd = &cobra.Command{
 	Use:   "create",
 	Short: "Create a WIF trust policy",
@@ -120,8 +125,8 @@ var wifTrustPolicyCreateCmd = &cobra.Command{
 		audience, _ := cmd.Flags().GetString("audience")
 		subject, _ := cmd.Flags().GetString("subject")
 		claims, _ := cmd.Flags().GetStringArray("claims")
-		permScope, _ := cmd.Flags().GetString("permission-scope")
-		envScope, _ := cmd.Flags().GetString("env-scope")
+		permScope, _ := cmd.Flags().GetString(flagPermissionScope)
+		envScope, _ := cmd.Flags().GetString(flagEnvScope)
 		description, _ := cmd.Flags().GetString("description")
 		return RunTrustPolicyCreate(cmd.Context(), env, env.Client, TrustPolicyCreateOpts{
 			Target:           readTrustPolicyTarget(cmd, env),
@@ -153,8 +158,8 @@ var wifTrustPolicyUpdateCmd = &cobra.Command{
 		subject, _ := cmd.Flags().GetString("subject")
 		claims, _ := cmd.Flags().GetStringArray("claims")
 		clearClaims, _ := cmd.Flags().GetBool("clear-claims")
-		permScope, _ := cmd.Flags().GetString("permission-scope")
-		envScope, _ := cmd.Flags().GetString("env-scope")
+		permScope, _ := cmd.Flags().GetString(flagPermissionScope)
+		envScope, _ := cmd.Flags().GetString(flagEnvScope)
 		description, _ := cmd.Flags().GetString("description")
 		return RunTrustPolicyUpdate(cmd.Context(), env, env.Client, TrustPolicyUpdateOpts{
 			Target:           readTrustPolicyTarget(cmd, env),
@@ -594,8 +599,8 @@ func bindTrustPolicyWriteFlags(cmd *cobra.Command) {
 	cmd.Flags().String("audience", "", "Expected OIDC audience claim (not used for aws_iam)")
 	cmd.Flags().String("subject", "", "Expected subject claim or AWS IAM role ARN")
 	cmd.Flags().StringArray("claims", nil, "Additional flat claim constraint as key=value (repeatable)")
-	cmd.Flags().String("permission-scope", "", "WIF session permission scope: read or write (defaults to read for oidc)")
-	cmd.Flags().String("env-scope", "", "Project-scope environment sensitivity bound: non_prod, prod, or all (defaults to non_prod for project-scope oidc)")
+	cmd.Flags().String(flagPermissionScope, "", "WIF session permission scope: read or write (defaults to read for oidc)")
+	cmd.Flags().String(flagEnvScope, "", "Project-scope environment sensitivity bound: non_prod, prod, or all (defaults to non_prod for project-scope oidc)")
 	cmd.Flags().String("description", "", "Human-readable description")
 }
 
