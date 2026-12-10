@@ -197,12 +197,32 @@ func (c *ServiceClient) ListResources(ctx context.Context, _, kindPath string) (
 	}
 }
 
-func (c *ServiceClient) listSecretsWithValues(ctx context.Context, listRaw []byte) ([]api.Resource, error) {
-	var meta []struct {
-		Key    string `json:"key"`
-		Source string `json:"source"`
+type secretListItem struct {
+	Key    string `json:"key"`
+	Source string `json:"source"`
+}
+
+func decodeSecretList(listRaw []byte) ([]secretListItem, error) {
+	trimmed := bytes.TrimSpace(listRaw)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var env struct {
+			Secrets []secretListItem `json:"secrets"`
+		}
+		if err := json.Unmarshal(trimmed, &env); err != nil {
+			return nil, err
+		}
+		return env.Secrets, nil
 	}
-	if err := json.Unmarshal(listRaw, &meta); err != nil {
+	var items []secretListItem
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (c *ServiceClient) listSecretsWithValues(ctx context.Context, listRaw []byte) ([]api.Resource, error) {
+	meta, err := decodeSecretList(listRaw)
+	if err != nil {
 		return nil, fmt.Errorf("decode secrets list: %w", err)
 	}
 	out := make([]api.Resource, 0, len(meta))
