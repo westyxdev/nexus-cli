@@ -28,7 +28,7 @@ func resolveResourceClient(cmd *cobra.Command) (*Env, ResourceAPI, ResourceDelet
 
 func newCIWIFResourceEnv(cmd *cobra.Command, serviceURL string) (*Env, ResourceAPI, ResourceDeleter, error) {
 	debug, _ := cmd.Flags().GetBool("debug")
-	var rt http.RoundTripper = http.DefaultTransport
+	rt := http.DefaultTransport
 	if httpdebug.Enabled(debug) {
 		rt = &httpdebug.Transport{Inner: rt, Out: os.Stderr}
 	}
@@ -72,7 +72,7 @@ func runWIFToken(ctx context.Context, cmd *cobra.Command, serviceURL, oidcToken,
 		serviceURL = strings.TrimSpace(os.Getenv("WESTYX_SERVICE_URL"))
 	}
 	debug, _ := cmd.Flags().GetBool("debug")
-	var rt http.RoundTripper = http.DefaultTransport
+	rt := http.DefaultTransport
 	if httpdebug.Enabled(debug) {
 		rt = &httpdebug.Transport{Inner: rt, Out: os.Stderr}
 	}
