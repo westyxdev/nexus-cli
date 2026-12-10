@@ -26,13 +26,13 @@ var secretGetCmd = &cobra.Command{
 	Short: "Get a secret value",
 	Args:  exactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, err := newEnv(cmd)
+		env, apiClient, _, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
 		service, _ := cmd.Flags().GetString("service")
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceGet(cmd.Context(), env, env.Client, secretKind, args[0], service, env.Environment)
+		return RunResourceGet(cmd.Context(), env, apiClient, secretKind, args[0], service, env.Environment)
 	},
 }
 
@@ -60,13 +60,13 @@ var secretSetCmd = &cobra.Command{
 			return err
 		}
 
-		env, err := newEnv(cmd)
+		env, apiClient, _, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
 		setArgs.Environment = env.Environment
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceSet(cmd.Context(), env, env.Client, secretKind, setArgs)
+		return RunResourceSet(cmd.Context(), env, apiClient, secretKind, setArgs)
 	},
 }
 
@@ -220,13 +220,13 @@ var secretListCmd = &cobra.Command{
 	Short: "List secrets",
 	Args:  noArgs("use --service <name> to filter by service"),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, err := newEnv(cmd)
+		env, apiClient, _, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
 		service, _ := cmd.Flags().GetString("service")
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceList(cmd.Context(), env, env.Client, secretKind, service, env.Environment)
+		return RunResourceList(cmd.Context(), env, apiClient, secretKind, service, env.Environment)
 	},
 }
 
@@ -235,7 +235,7 @@ var secretDeleteCmd = &cobra.Command{
 	Short: "Delete a secret (all versions, or a specific --version)",
 	Args:  exactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, err := newEnv(cmd)
+		env, _, delClient, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
@@ -246,7 +246,7 @@ var secretDeleteCmd = &cobra.Command{
 			return clierror.ErrUsage("--version must be a positive integer")
 		}
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceDelete(cmd.Context(), env, env.Client, secretKind, ResourceDeleteArgs{
+		return RunResourceDelete(cmd.Context(), env, delClient, secretKind, ResourceDeleteArgs{
 			Key:         args[0],
 			Service:     service,
 			Environment: env.Environment,

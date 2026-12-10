@@ -25,6 +25,8 @@ type TrustPolicy struct {
 	Audience         string         `json:"audience"`
 	Subject          string         `json:"subject"`
 	ClaimsConstraint map[string]any `json:"claims_constraint,omitempty"`
+	PermissionScope  string         `json:"permission_scope,omitempty"`
+	EnvironmentScope string         `json:"environment_scope,omitempty"`
 	Description      string         `json:"description,omitempty"`
 	CreatedAt        string         `json:"created_at"`
 	UpdatedAt        string         `json:"updated_at"`
@@ -37,6 +39,8 @@ type TrustPolicyRequest struct {
 	Audience         string          `json:"audience,omitempty"`
 	Subject          string          `json:"subject,omitempty"`
 	ClaimsConstraint *map[string]any `json:"claims_constraint,omitempty"`
+	PermissionScope  string          `json:"permission_scope,omitempty"`
+	EnvironmentScope string          `json:"environment_scope,omitempty"`
 	Description      *string         `json:"description,omitempty"`
 }
 

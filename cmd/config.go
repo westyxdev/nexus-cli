@@ -14,13 +14,13 @@ var configGetCmd = &cobra.Command{
 	Short: "Get a config value",
 	Args:  exactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, err := newEnv(cmd)
+		env, apiClient, _, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
 		service, _ := cmd.Flags().GetString("service")
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceGet(cmd.Context(), env, env.Client, configKind, args[0], service, env.Environment)
+		return RunResourceGet(cmd.Context(), env, apiClient, configKind, args[0], service, env.Environment)
 	},
 }
 
@@ -29,14 +29,14 @@ var configSetCmd = &cobra.Command{
 	Short: "Set a config value",
 	Args:  exactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, err := newEnv(cmd)
+		env, apiClient, _, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
 		service, _ := cmd.Flags().GetString("service")
 		asJSON, _ := cmd.Flags().GetBool("json")
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceSet(cmd.Context(), env, env.Client, configKind, ResourceSetArgs{
+		return RunResourceSet(cmd.Context(), env, apiClient, configKind, ResourceSetArgs{
 			Key: args[0], Value: args[1], Service: service, Environment: env.Environment, JSON: asJSON,
 		})
 	},
@@ -47,13 +47,13 @@ var configListCmd = &cobra.Command{
 	Short: "List configs",
 	Args:  noArgs("use --service <name> to filter by service"),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, err := newEnv(cmd)
+		env, apiClient, _, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
 		service, _ := cmd.Flags().GetString("service")
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceList(cmd.Context(), env, env.Client, configKind, service, env.Environment)
+		return RunResourceList(cmd.Context(), env, apiClient, configKind, service, env.Environment)
 	},
 }
 
@@ -62,14 +62,14 @@ var configDeleteCmd = &cobra.Command{
 	Short: "Delete a config",
 	Args:  exactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, err := newEnv(cmd)
+		env, _, delClient, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
 		service, _ := cmd.Flags().GetString("service")
 		yes, _ := cmd.Flags().GetBool("yes")
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceDelete(cmd.Context(), env, env.Client, configKind, ResourceDeleteArgs{
+		return RunResourceDelete(cmd.Context(), env, delClient, configKind, ResourceDeleteArgs{
 			Key:         args[0],
 			Service:     service,
 			Environment: env.Environment,

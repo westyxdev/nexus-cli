@@ -14,13 +14,13 @@ var flagGetCmd = &cobra.Command{
 	Short: "Get a feature flag value",
 	Args:  exactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, err := newEnv(cmd)
+		env, apiClient, _, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
 		service, _ := cmd.Flags().GetString("service")
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceGet(cmd.Context(), env, env.Client, flagKind, args[0], service, env.Environment)
+		return RunResourceGet(cmd.Context(), env, apiClient, flagKind, args[0], service, env.Environment)
 	},
 }
 
@@ -29,13 +29,13 @@ var flagSetCmd = &cobra.Command{
 	Short: "Set a feature flag value",
 	Args:  exactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, err := newEnv(cmd)
+		env, apiClient, _, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
 		service, _ := cmd.Flags().GetString("service")
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceSet(cmd.Context(), env, env.Client, flagKind, ResourceSetArgs{
+		return RunResourceSet(cmd.Context(), env, apiClient, flagKind, ResourceSetArgs{
 			Key: args[0], Value: args[1], Service: service, Environment: env.Environment,
 		})
 	},
@@ -46,13 +46,13 @@ var flagListCmd = &cobra.Command{
 	Short: "List feature flags",
 	Args:  noArgs("use --service <name> to filter by service"),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, err := newEnv(cmd)
+		env, apiClient, _, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
 		service, _ := cmd.Flags().GetString("service")
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceList(cmd.Context(), env, env.Client, flagKind, service, env.Environment)
+		return RunResourceList(cmd.Context(), env, apiClient, flagKind, service, env.Environment)
 	},
 }
 
@@ -61,14 +61,14 @@ var flagDeleteCmd = &cobra.Command{
 	Short: "Delete a feature flag",
 	Args:  exactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, err := newEnv(cmd)
+		env, _, delClient, err := resolveResourceClient(cmd)
 		if err != nil {
 			return err
 		}
 		service, _ := cmd.Flags().GetString("service")
 		yes, _ := cmd.Flags().GetBool("yes")
 		noticeIfDefaultEnvironmentForArg(env, service)
-		return RunResourceDelete(cmd.Context(), env, env.Client, flagKind, ResourceDeleteArgs{
+		return RunResourceDelete(cmd.Context(), env, delClient, flagKind, ResourceDeleteArgs{
 			Key:         args[0],
 			Service:     service,
 			Environment: env.Environment,
