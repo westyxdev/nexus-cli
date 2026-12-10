@@ -125,3 +125,34 @@ func TestExchangeAndServiceClient(t *testing.T) {
 		t.Fatalf("update config failed: %v", err)
 	}
 }
+
+func TestServiceClient_ListSecretsEnvelope(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/secrets":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"secrets": []map[string]any{
+					{"key": "DB_PASS", "source": "service"},
+					{"key": "UMB_SEC", "source": "umbrella:u1"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/secrets/DB_PASS":
+			_ = json.NewEncoder(w).Encode(map[string]any{"key": "DB_PASS", "value": "s1"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/secrets/UMB_SEC":
+			_ = json.NewEncoder(w).Encode(map[string]any{"key": "UMB_SEC", "value": "s2"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sc := NewServiceClient(srv.URL, ExchangeResult{SessionToken: "tok", ServiceKind: "backend", WIFProvider: "oidc", Scope: "read"}, srv.Client())
+	list, err := sc.ListResources(ctx, "wif-service", "secrets")
+	if err != nil {
+		t.Fatalf("ListResources secrets failed: %v", err)
+	}
+	if len(list) != 2 || list[0].Key != "DB_PASS" || list[0].Value != "s1" || list[1].Key != "UMB_SEC" || list[1].Value != "s2" {
+		t.Fatalf("unexpected secrets list: %+v", list)
+	}
+}
