@@ -91,7 +91,7 @@ var defaultTenantForProjects = []map[string]any{
 
 var defaultProjects = []map[string]any{
 	{"id": "c3d4e5f6-a7b8-9012-cdef-123456789012", "name": "backend-api", "tier": "s"},
-	{"id": "d4e5f6a7-b8c9-0123-def0-234567890123", "name": "data-pipeline", "tier": "xs"},
+	{"id": "d4e5f6a7-b8c9-0123-def0-234567890123", "name": "data-pipeline", "tier": "m"},
 }
 
 // --- project list ---

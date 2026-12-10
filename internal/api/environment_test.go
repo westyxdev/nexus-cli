@@ -40,7 +40,7 @@ func TestListEnvironments_DecodesEnvironmentsAndQuota(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
 			"project_id":       "p1",
-			"tier":             "xl",
+			"tier":             "l",
 			"max_environments": 25,
 			"environments": []map[string]any{
 				{
@@ -86,7 +86,7 @@ func TestListEnvironments_DecodesUnlimitedQuota(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
 			"project_id":           "p1",
-			"tier":                 "xl",
+			"tier":                 "l",
 			"max_environments":     -1,
 			"allowed_environments": []string{"prod"},
 		})

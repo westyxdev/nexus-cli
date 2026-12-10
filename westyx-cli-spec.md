@@ -538,7 +538,7 @@ Stored in the global config (`os.UserConfigDir()/westyx/config.json`).
 ```
   ID                                    NAME           TIER   ACTIVE
   c3d4e5f6-a7b8-9012-cdef-123456789012  backend-api    s      *
-  d4e5f6a7-b8c9-0123-def0-234567890123  data-pipeline  xs
+  d4e5f6a7-b8c9-0123-def0-234567890123  data-pipeline  m
 ```
 
 #### `westyx project set <id|name> [--tenant <id|name>]`
@@ -744,8 +744,8 @@ Set the SDK's baseUrl to https://swift-ocean-a5rx7.westyx.dev in your app.
 
 | Tier | Environments accessible |
 |---|---|
-| `free`, `xs` | `develop` (personal dev environment) |
-| `s`, `m`, `l`, `xl` | `develop`, `test` |
+| `free` | `develop` (personal dev environment) |
+| `s`, `m`, `l` | `develop`, `test` |
 
 Production environments (`staging`, `qa`, `prod`, `prod-blue`, `prod-green`) are **never** accessible via Developer WIF.
 
@@ -1221,7 +1221,7 @@ snap_01jw...    -               staging  2026-06-04 09:11     keep           5
 
 Default auto-delete: 7 days (matches platform default). `--auto-delete-days=never` sets `auto_delete_at = null` (pinned - never auto-deleted).
 
-`--auto-delete-days` validation is enforced by the API. The CLI surfaces the error message from the API without duplicating tier-limit logic. Example error: `✗ auto_delete_days exceeds tier maximum (tier "xs" allows at most 14 days).`
+`--auto-delete-days` validation is enforced by the API. The CLI surfaces the error message from the API without duplicating tier-limit logic. Example error: `✗ auto_delete_days exceeds tier maximum (tier "s" allows at most 14 days).`
 
 ### `westyx snapshot delete`
 
