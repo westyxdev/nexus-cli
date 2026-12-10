@@ -182,7 +182,7 @@ func TestRunEnvironmentList_DetailedTableShowsQuotaAndCustomSlugs(t *testing.T) 
 
 func TestRunEnvironmentList_UnlimitedQuotaShowsUnlimited(t *testing.T) {
 	f := &fakeEnvironmentAPI{envs: api.ProjectEnvironments{
-		Tier:            "xl",
+		Tier:            "l",
 		MaxEnvironments: -1,
 		Environments: []api.ProjectEnvironment{
 			{Slug: "prod-eu", DisplayName: "Production EU", EnvClass: "prod_grade", Sensitivity: "prod_grade", Level: 1, Enabled: true},

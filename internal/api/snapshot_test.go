@@ -125,7 +125,7 @@ func TestCreateSnapshot_ValidationError_SurfacesServerMessage(t *testing.T) {
 	client := stubNexus(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]string{ //nolint:errcheck
-			"error": `auto_delete_days_exceeds_tier_max: tier "xs" allows at most 14 days, got 20`,
+			"error": `auto_delete_days_exceeds_tier_max: tier "s" allows at most 14 days, got 20`,
 		})
 	})
 	days := 20
@@ -133,7 +133,7 @@ func TestCreateSnapshot_ValidationError_SurfacesServerMessage(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if err.Error() != `auto_delete_days_exceeds_tier_max: tier "xs" allows at most 14 days, got 20` {
+	if err.Error() != `auto_delete_days_exceeds_tier_max: tier "s" allows at most 14 days, got 20` {
 		t.Errorf("got err = %v", err)
 	}
 }

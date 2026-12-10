@@ -24,7 +24,7 @@ func tenants() []api.Tenant {
 func projects() []api.Project {
 	return []api.Project{
 		{ID: "pid-1", Name: "backend-api", Tier: "s"},
-		{ID: "pid-2", Name: "data-pipeline", Tier: "xs"},
+		{ID: "pid-2", Name: "data-pipeline", Tier: "m"},
 	}
 }
 
@@ -397,7 +397,7 @@ func TestProjectEnvironments_TableShowsSlugNameLevelClassActive(t *testing.T) {
 
 func TestProjectEnvironments_JSONPreservesNameTierAndMetadata(t *testing.T) {
 	var b strings.Builder
-	rows := output.WrapProjectEnvironments("xl", projectEnvironments(), []string{"qa-1", "prod-eu"})
+	rows := output.WrapProjectEnvironments("l", projectEnvironments(), []string{"qa-1", "prod-eu"})
 	if err := output.Print(&b, "SLUG\tNAME\tLEVEL\tCLASS\tACTIVE", rows, "json", ""); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -408,7 +408,7 @@ func TestProjectEnvironments_JSONPreservesNameTierAndMetadata(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("len = %d, want 2", len(got))
 	}
-	if got[0].Name != "qa-1" || got[0].Slug != "qa-1" || got[0].Tier != "xl" || got[0].Level != 4 || got[0].EnvClass != "non_prod" {
+	if got[0].Name != "qa-1" || got[0].Slug != "qa-1" || got[0].Tier != "l" || got[0].Level != 4 || got[0].EnvClass != "non_prod" {
 		t.Errorf("got[0] = %+v", got[0])
 	}
 	if got[1].Name != "prod-eu" || got[1].Sensitivity != "prod_grade" || !got[1].Enabled {
