@@ -40,7 +40,7 @@ jobs:
             -e GOTOOLCHAIN=auto \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
-            docker.io/library/golang:1.26.11 \
+            docker.io/library/golang:1.26.12 \
             bash -ec '
               cp -a /src /tmp/work
               cd /tmp/work
@@ -237,8 +237,8 @@ jobs:
                 --recursive \
                 --exclude "*" \
                 --include "westyx-*.tar.gz" \
-                --include "westyx-cli_*.deb" \
-                --include "westyx-cli_*.rpm" \
+                --include "westyx*.deb" \
+                --include "westyx*.rpm" \
                 --include "westyx-*.zip" \
                 --include "westyx_*_checksums.txt" \
                 --include "westyx_*_checksums.txt.sig"
@@ -265,6 +265,121 @@ jobs:
                 echo "==> cli/channels/${CHANNEL}/manifest.json updated"
               fi
               aws s3 cp westyx.gpg "s3://get-westyx-cloud/cli/westyx.gpg" \
+                --endpoint-url "$R2_ENDPOINT" --content-type "text/plain"
+            '
+
+  publish-apt-repo:
+    name: Publish Signed APT Repository to R2
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: [release]
+    runs-on: [self-hosted, build]
+    concurrency:
+      group: cli-apt-repo-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-dist
+          path: dist/
+      - name: Build and sync GPG-signed APT repo to R2
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -e GPG_PRIVATE_KEY \
+            -e R2_ENDPOINT \
+            -e AWS_ACCESS_KEY_ID \
+            -e AWS_SECRET_ACCESS_KEY \
+            -e AWS_DEFAULT_REGION \
+            docker.io/library/debian:bookworm-slim \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends reprepro gnupg awscli ca-certificates >/dev/null
+              mkdir -p ~/.gnupg && chmod 700 ~/.gnupg
+              echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
+              echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
+              gpg-agent --daemon --allow-loopback-pinentry
+              umask 077
+              KEYFILE=$(mktemp)
+              trap '\''rm -f "$KEYFILE"'\'' EXIT
+              printf "%s\n" "$GPG_PRIVATE_KEY" > "$KEYFILE"
+              gpg --batch --import "$KEYFILE"
+              rm -f "$KEYFILE"
+
+              mkdir -p /tmp/apt-repo
+              aws s3 sync "s3://get-westyx-cloud/apt/" /tmp/apt-repo/ --endpoint-url "$R2_ENDPOINT"
+              bash /src/scripts/build-apt-repo.sh /tmp/apt-repo /src/dist "releases@westyx.dev" /src/westyx.gpg
+
+              # Upload pool packages before metadata so clients never see dangling Packages entries.
+              aws s3 sync /tmp/apt-repo/pool/ "s3://get-westyx-cloud/apt/pool/" --endpoint-url "$R2_ENDPOINT"
+              aws s3 sync /tmp/apt-repo/dists/ "s3://get-westyx-cloud/apt/dists/" --endpoint-url "$R2_ENDPOINT" --delete
+              aws s3 sync /tmp/apt-repo/db/ "s3://get-westyx-cloud/apt/db/" --endpoint-url "$R2_ENDPOINT" --delete
+              aws s3 cp /tmp/apt-repo/westyx.asc "s3://get-westyx-cloud/apt/westyx.asc" \
+                --endpoint-url "$R2_ENDPOINT" --content-type "text/plain"
+              aws s3 cp /tmp/apt-repo/westyx.gpg "s3://get-westyx-cloud/apt/westyx.gpg" \
+                --endpoint-url "$R2_ENDPOINT" --content-type "application/pgp-keys"
+            '
+
+  publish-rpm-repo:
+    name: Publish Signed RPM Repository to R2
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: [release]
+    runs-on: [self-hosted, build]
+    concurrency:
+      group: cli-rpm-repo-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-dist
+          path: dist/
+      - name: Build and sync GPG-signed RPM repo to R2
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -e GPG_PRIVATE_KEY \
+            -e R2_ENDPOINT \
+            -e AWS_ACCESS_KEY_ID \
+            -e AWS_SECRET_ACCESS_KEY \
+            -e AWS_DEFAULT_REGION \
+            docker.io/library/fedora:44 \
+            bash -euo pipefail -c '
+              dnf install -y -q createrepo_c rpm-sign gnupg2 awscli2 >/dev/null
+              mkdir -p ~/.gnupg && chmod 700 ~/.gnupg
+              echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
+              echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
+              gpg-agent --daemon --allow-loopback-pinentry
+              umask 077
+              KEYFILE=$(mktemp)
+              trap '\''rm -f "$KEYFILE"'\'' EXIT
+              printf "%s\n" "$GPG_PRIVATE_KEY" > "$KEYFILE"
+              gpg --batch --import "$KEYFILE"
+              rm -f "$KEYFILE"
+
+              mkdir -p /tmp/rpm-repo
+              aws s3 sync "s3://get-westyx-cloud/rpm/" /tmp/rpm-repo/ --endpoint-url "$R2_ENDPOINT"
+              bash /src/scripts/build-rpm-repo.sh /tmp/rpm-repo /src/dist "releases@westyx.dev" /src/westyx.gpg
+
+              # Upload signed RPMs before repodata so dnf never sees dangling metadata entries.
+              aws s3 sync /tmp/rpm-repo/packages/ "s3://get-westyx-cloud/rpm/packages/" --endpoint-url "$R2_ENDPOINT"
+              aws s3 sync /tmp/rpm-repo/repodata/ "s3://get-westyx-cloud/rpm/repodata/" --endpoint-url "$R2_ENDPOINT" --delete
+              aws s3 cp /tmp/rpm-repo/westyx.gpg "s3://get-westyx-cloud/rpm/westyx.gpg" \
+                --endpoint-url "$R2_ENDPOINT" --content-type "text/plain"
+              aws s3 cp /tmp/rpm-repo/westyx.asc "s3://get-westyx-cloud/rpm/westyx.asc" \
                 --endpoint-url "$R2_ENDPOINT" --content-type "text/plain"
             '
 

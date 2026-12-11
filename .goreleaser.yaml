@@ -52,12 +52,16 @@ signs:
 nfpms:
   - id: packages
     ids: [westyx]
-    package_name: westyx-cli
+    package_name: westyx
     vendor: Westyx
     homepage: https://westyx.dev
     maintainer: "Westyx <releases@westyx.dev>"
     description: "Westyx CLI - secrets, configs, feature flags. One platform."
     license: "Proprietary"
+    replaces:
+      - westyx-cli
+    conflicts:
+      - westyx-cli
     formats:
       - deb
       - rpm
