@@ -33,7 +33,7 @@ for rpm_file in "${RPMS[@]}"; do
   cp "$rpm_file" "$dest"
   rpmsign --addsign \
     --define "_gpg_name ${GPG_KEY_ID}" \
-    --define "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --digest-algo sha256 -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
+    --define "__gpg_sign_cmd %{__gpg} --batch --no-verbose --no-armor --pinentry-mode loopback --digest-algo sha256 -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
     "$dest"
 done
 
