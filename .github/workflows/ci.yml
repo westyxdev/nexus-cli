@@ -40,7 +40,7 @@ jobs:
             -e GOTOOLCHAIN=auto \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
-            docker.io/library/golang:1.26.11 \
+            docker.io/library/golang:1.26.12 \
             bash -ec '
               cp -a /src /tmp/work
               cd /tmp/work
