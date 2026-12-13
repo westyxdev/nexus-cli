@@ -153,7 +153,7 @@ func devSetupProject(ctx context.Context, env *Env, setupAPI DevSetupAPI, opts D
 		return cfg, false, nil
 	}
 	single := singleService(cfg, opts.Service)
-	if err := devSetupValues(ctx, env, setupAPI, single); err != nil {
+	if err := devSetupValues(ctx, env, setupAPI, opts.Service, single, setupPullTargets(cfg, opts.Service)); err != nil {
 		return cfg, true, err
 	}
 	if opts.EnvFile {
@@ -338,9 +338,7 @@ func issueDevCredential(ctx context.Context, env *Env, setupAPI DevSetupAPI, oid
 		return devcreds.Entry{}, err
 	}
 	if svc.IsUmbrella {
-		return devcreds.Entry{}, clierror.ErrUsage(fmt.Sprintf(
-			"Cannot configure Developer WIF for umbrella service %q. Umbrella services have no runtime endpoint. Pick a concrete service.",
-			svc.Name))
+		return devcreds.Entry{}, umbrellaSetupError(svc.Name)
 	}
 	if svc.Endpoint == "" {
 		return devcreds.Entry{}, fmt.Errorf(
@@ -484,15 +482,38 @@ func storedContextNames(env *Env) (tenantName, projectName string) {
 	return tenantName, projectName
 }
 
+func umbrellaSetupError(name string) error {
+	return clierror.ErrUsage(fmt.Sprintf(
+		"Cannot configure Developer WIF for umbrella service %q. Umbrella services have no runtime endpoint. Pick a concrete service.",
+		name))
+}
+
+func setupPullTargets(cfg projectconfig.Config, serviceFlag string) []string {
+	if serviceFlag != "" {
+		return []string{serviceFlag}
+	}
+	if named := scriptServices(cfg); len(named) > 0 {
+		return named
+	}
+	if cfg.Service != "" {
+		return []string{cfg.Service}
+	}
+	return nil
+}
+
 // devSetupValues gives a project without a .wx one: pulled when Nexus already
 // holds the project's values, otherwise analyzed from .env. An analyzed file is
 // not pushed here - its classification decides what becomes a secret, so a
 // person reviews it first.
-// single, when set, is the one service the values belong to; an analyzed file
-// is written against it instead of a template service.
-func devSetupValues(ctx context.Context, env *Env, setupAPI DevSetupAPI, single string) error {
+// serviceFlag, when set, scopes the initial pull to that explicit service;
+// targets are the services ensured present in an existing workspace .wx;
+// single is the one service an analyzed .env file belongs to.
+func devSetupValues(ctx context.Context, env *Env, setupAPI DevSetupAPI, serviceFlag, single string, targets []string) error {
 	wxPath := defaultWxPath(env.CWD)
 	if _, err := os.Stat(wxPath); err == nil {
+		if len(targets) > 0 {
+			return ensureServicesInExistingWx(ctx, env, setupAPI, wxPath, targets)
+		}
 		fmt.Fprintf(env.Out, "✓ Values: %s is present\n", wxPath)
 		return nil
 	}
@@ -501,7 +522,16 @@ func devSetupValues(ctx context.Context, env *Env, setupAPI DevSetupAPI, single 
 		return err
 	}
 	if len(services) > 0 {
-		return RunDevPull(ctx, env, setupAPI, wxPath, true, "")
+		if serviceFlag != "" {
+			svc, err := setupAPI.GetService(ctx, serviceFlag, env.ProjectID, env.Environment)
+			if err != nil {
+				return err
+			}
+			if svc.IsUmbrella {
+				return umbrellaSetupError(svc.Name)
+			}
+		}
+		return RunDevPull(ctx, env, setupAPI, wxPath, true, serviceFlag)
 	}
 	envPath := filepath.Join(env.CWD, ".env")
 	if _, err := os.Stat(envPath); err == nil {
@@ -524,6 +554,63 @@ func devSetupValues(ctx context.Context, env *Env, setupAPI DevSetupAPI, single 
 	}
 	fmt.Fprintln(env.Out, "Values: nothing to import - no .env here and no services in Nexus yet")
 	return nil
+}
+
+// ensureServicesInExistingWx merges any missing target services into an existing workspace .wx.
+func ensureServicesInExistingWx(ctx context.Context, env *Env, setupAPI DevSetupAPI, wxPath string, targets []string) error {
+	fh, err := os.Open(wxPath)
+	if err != nil {
+		return err
+	}
+	existing, parseErr := wxfile.Parse(fh)
+	fh.Close() //nolint:errcheck
+	if parseErr != nil {
+		fmt.Fprintf(env.Out, "✓ Values: %s is present\n", wxPath)
+		return nil
+	}
+	// Only auto-merge into .wx files bound to this exact workspace; hand-written or foreign files are left untouched.
+	wsMatch := existing.Workspace.Tenant != "" && existing.Workspace.Project != "" &&
+		existing.Workspace.Tenant == env.TenantID && existing.Workspace.Project == env.ProjectID
+	if !wsMatch {
+		fmt.Fprintf(env.Out, "✓ Values: %s is present\n", wxPath)
+		return nil
+	}
+	pulled := false
+	for _, target := range targets {
+		svc, err := setupAPI.GetService(ctx, target, env.ProjectID, env.Environment)
+		if err != nil {
+			return err
+		}
+		if svc.IsUmbrella {
+			return umbrellaSetupError(svc.Name)
+		}
+		if wxHasService(existing, svc) {
+			continue
+		}
+		if err := RunDevPull(ctx, env, setupAPI, wxPath, true, target); err != nil {
+			return err
+		}
+		pulled = true
+	}
+	if !pulled {
+		fmt.Fprintf(env.Out, "✓ Values: %s is present\n", wxPath)
+	}
+	return nil
+}
+
+func wxHasService(f wxfile.File, svc api.Service) bool {
+	for _, s := range f.Services {
+		if s.ID != "" && svc.ID != "" {
+			if s.ID == svc.ID {
+				return true
+			}
+			continue
+		}
+		if svc.Name != "" && s.Name == svc.Name {
+			return true
+		}
+	}
+	return false
 }
 
 // canCreateWorkspace reports whether dev setup may create a new .westyx/config

@@ -858,3 +858,171 @@ func TestRunDevSetup_AllowsSubdirWithDotEnvAndHomeDotfilesRepo(t *testing.T) {
 		require.NoError(t, err)
 	})
 }
+
+// Regression test for #599: in an empty directory (no .westyx/.wx) on a multi-env project
+// where unrelated services share a name across environments, dev setup --service <id>
+// must scope the initial auto-pull to that service rather than running an unscoped pull.
+func TestRunDevSetup_ServiceFlagScopesAutoPullOnMultiEnvProject(t *testing.T) {
+	dir := t.TempDir()
+	credsDir := t.TempDir()
+
+	targetID := "11111111-2222-3333-4444-555555555555"
+	targetSvc := api.Service{
+		ID:       targetID,
+		Name:     "backend-api",
+		Kind:     "backend",
+		Env:      "develop",
+		Endpoint: "https://backend-api.westyx.dev",
+	}
+	otherDev := api.Service{ID: "svc-vue-1", Name: "Vue Dashboard", Kind: "frontend", Env: "develop"}
+	otherPersonal := api.Service{ID: "svc-vue-2", Name: "Vue Dashboard", Kind: "frontend", Env: "dev-alice"}
+
+	fake := &multiSetupAPI{
+		services: map[string]api.Service{targetID: targetSvc},
+		listed:   []api.Service{otherDev, otherPersonal, targetSvc},
+		resources: map[string][]api.Resource{
+			targetID:    {{Kind: "config", Key: "APP_ENV", Value: "develop"}},
+			"svc-vue-1": {{Kind: "config", Key: "OTHER_KEY", Value: "should-not-be-pulled"}},
+		},
+	}
+
+	env := setupEnv(dir) // env.Environment is "" (multi-env project, no active env)
+	require.NoError(t, RunDevSetup(context.Background(), env, fake, DevSetupOptions{
+		CredsDir:  credsDir,
+		OIDCToken: tok("jwt"),
+		Service:   targetID,
+	}))
+
+	wxBytes, err := os.ReadFile(filepath.Join(dir, ".westyx", ".wx"))
+	require.NoError(t, err)
+	wxContent := string(wxBytes)
+	assert.Contains(t, wxContent, `"backend-api"`)
+	assert.Contains(t, wxContent, `APP_ENV`)
+	assert.NotContains(t, wxContent, `Vue Dashboard`)
+	assert.NotContains(t, wxContent, `OTHER_KEY`)
+	assert.Equal(t, []string{targetID}, fake.exchanged)
+}
+
+func TestRunDevSetup_SecondServiceFlagMergesIntoExistingWx(t *testing.T) {
+	dir := t.TempDir()
+	credsDir := t.TempDir()
+
+	svcA := api.Service{ID: "svc-a", Name: "api-a", Kind: "backend", Env: "develop", Endpoint: "https://a.westyx.dev"}
+	svcB := api.Service{ID: "svc-b", Name: "api-b", Kind: "backend", Env: "develop", Endpoint: "https://b.westyx.dev"}
+	fake := &multiSetupAPI{
+		services: map[string]api.Service{"svc-a": svcA, "svc-b": svcB},
+		listed:   []api.Service{svcA, svcB},
+		resources: map[string][]api.Resource{
+			"svc-a": {{Kind: "config", Key: "KEY_A", Value: "val-a"}},
+			"svc-b": {{Kind: "config", Key: "KEY_B", Value: "val-b"}},
+		},
+	}
+
+	require.NoError(t, RunDevSetup(context.Background(), setupEnv(dir), fake, DevSetupOptions{
+		CredsDir: credsDir, OIDCToken: tok("jwt"), Service: "svc-a",
+	}))
+	require.NoError(t, RunDevSetup(context.Background(), setupEnv(dir), fake, DevSetupOptions{
+		CredsDir: credsDir, OIDCToken: tok("jwt"), Service: "svc-b",
+	}))
+
+	wxBytes, err := os.ReadFile(filepath.Join(dir, ".westyx", ".wx"))
+	require.NoError(t, err)
+	wxContent := string(wxBytes)
+	assert.Contains(t, wxContent, `"api-a"`)
+	assert.Contains(t, wxContent, `KEY_A`)
+	assert.Contains(t, wxContent, `"api-b"`)
+	assert.Contains(t, wxContent, `KEY_B`)
+}
+
+func TestRunDevSetup_UmbrellaServiceDoesNotWriteWx(t *testing.T) {
+	dir := t.TempDir()
+	umbrella := api.Service{ID: "svc-umb", Name: "shared", Kind: "umbrella", IsUmbrella: true, Env: "develop"}
+	fake := &multiSetupAPI{
+		services: map[string]api.Service{"shared": umbrella},
+		listed:   []api.Service{umbrella},
+	}
+
+	err := RunDevSetup(context.Background(), setupEnv(dir), fake, DevSetupOptions{
+		CredsDir: t.TempDir(), OIDCToken: tok("jwt"), Service: "shared",
+	})
+	require.Error(t, err)
+	assertErrUsageCmd(t, err)
+	assert.Contains(t, err.Error(), "umbrella")
+	_, statErr := os.Stat(filepath.Join(dir, ".westyx", ".wx"))
+	assert.True(t, os.IsNotExist(statErr), "umbrella rejection must not leave an empty .wx behind")
+}
+
+func TestRunDevSetup_SameNamedServiceDifferentEnvReplacesBlock(t *testing.T) {
+	dir := t.TempDir()
+	credsDir := t.TempDir()
+
+	svcDev := api.Service{ID: "svc-vue-dev", Name: "Vue Dashboard", Kind: "frontend", Env: "develop", Endpoint: "https://vue-dev.westyx.dev"}
+	svcAlice := api.Service{ID: "svc-vue-alice", Name: "Vue Dashboard", Kind: "frontend", Env: "dev-alice", Endpoint: "https://vue-alice.westyx.dev"}
+	fake := &multiSetupAPI{
+		services: map[string]api.Service{svcDev.ID: svcDev, svcAlice.ID: svcAlice},
+		listed:   []api.Service{svcDev, svcAlice},
+		resources: map[string][]api.Resource{
+			svcDev.ID:   {{Kind: "config", Key: "API_URL", Value: "https://dev.example"}},
+			svcAlice.ID: {{Kind: "config", Key: "API_URL", Value: "https://alice.example"}},
+		},
+	}
+
+	require.NoError(t, RunDevSetup(context.Background(), setupEnv(dir), fake, DevSetupOptions{
+		CredsDir: credsDir, OIDCToken: tok("jwt"), Service: svcDev.ID,
+	}))
+	require.NoError(t, RunDevSetup(context.Background(), setupEnv(dir), fake, DevSetupOptions{
+		CredsDir: credsDir, OIDCToken: tok("jwt"), Service: svcAlice.ID,
+	}))
+
+	wxBytes, err := os.ReadFile(filepath.Join(dir, ".westyx", ".wx"))
+	require.NoError(t, err)
+	wxContent := string(wxBytes)
+	assert.Contains(t, wxContent, svcAlice.ID)
+	assert.Contains(t, wxContent, "https://alice.example")
+	assert.NotContains(t, wxContent, "https://dev.example")
+}
+
+func TestRunDevSetup_PlainSetupAfterScopedSetupMergesMissingScriptService(t *testing.T) {
+	dir := projectWithScripts(t)
+	credsDir := t.TempDir()
+
+	svcAPI := api.Service{ID: "s-api", Name: "website-api", Kind: "backend", Env: "develop", Endpoint: "https://api.westyx.dev"}
+	svcWorker := api.Service{ID: "s-worker", Name: "website-worker", Kind: "backend", Env: "develop", Endpoint: "https://worker.westyx.dev"}
+	fake := &multiSetupAPI{
+		services: map[string]api.Service{"website-api": svcAPI, "website-worker": svcWorker},
+		listed:   []api.Service{svcAPI, svcWorker},
+		resources: map[string][]api.Resource{
+			"s-api":    {{Kind: "config", Key: "API_KEY", Value: "api-val"}},
+			"s-worker": {{Kind: "config", Key: "WORKER_KEY", Value: "worker-val"}},
+		},
+	}
+
+	require.NoError(t, RunDevSetup(context.Background(), setupEnv(dir), fake, DevSetupOptions{
+		CredsDir: credsDir, OIDCToken: tok("jwt"), Service: "website-api",
+	}))
+	require.NoError(t, RunDevSetup(context.Background(), setupEnv(dir), fake, DevSetupOptions{
+		CredsDir: credsDir, OIDCToken: tok("jwt"),
+	}))
+
+	wxBytes, err := os.ReadFile(filepath.Join(dir, ".westyx", ".wx"))
+	require.NoError(t, err)
+	wxContent := string(wxBytes)
+	assert.Contains(t, wxContent, `"website-api"`)
+	assert.Contains(t, wxContent, `API_KEY`)
+	assert.Contains(t, wxContent, `"website-worker"`)
+	assert.Contains(t, wxContent, `WORKER_KEY`)
+}
+
+func TestRunDevSetup_ServiceFlagOnEmptyWorkspaceWxLeavesItAlone(t *testing.T) {
+	dir := projectWithScripts(t)
+	wxPath := filepath.Join(dir, ".westyx", ".wx")
+	require.NoError(t, os.WriteFile(wxPath, []byte("# hand-written\n"), 0o600))
+
+	require.NoError(t, RunDevSetup(context.Background(), setupEnv(dir), &multiSetupAPI{services: threeServices()}, DevSetupOptions{
+		CredsDir: t.TempDir(), OIDCToken: tok("jwt"), Service: "website-api",
+	}))
+
+	got, err := os.ReadFile(wxPath)
+	require.NoError(t, err)
+	assert.Equal(t, "# hand-written\n", string(got))
+}
