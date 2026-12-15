@@ -13,6 +13,11 @@ import (
 	"github.com/westyxdev/nexus-cli/internal/output"
 )
 
+const (
+	flagCleanupTrustPolicies     = "cleanup-trust-policies"
+	flagAcknowledgeMissingAPIKey = "acknowledge-missing-api-key"
+)
+
 // AuthMigrationFinalizeOpts holds CLI flags for auth-migration complete and cancel.
 type AuthMigrationFinalizeOpts struct {
 	Yes                         bool
@@ -74,8 +79,8 @@ var serviceAuthMigrationCompleteCmd = &cobra.Command{
 			return err
 		}
 		yes, _ := cmd.Flags().GetBool("yes")
-		cleanup, _ := cmd.Flags().GetBool("cleanup-trust-policies")
-		ackMissingKey, _ := cmd.Flags().GetBool("acknowledge-missing-api-key")
+		cleanup, _ := cmd.Flags().GetBool(flagCleanupTrustPolicies)
+		ackMissingKey, _ := cmd.Flags().GetBool(flagAcknowledgeMissingAPIKey)
 		noticeIfDefaultEnvironmentForArg(env, args[0])
 		return RunServiceAuthMigrationComplete(cmd.Context(), env, env.Client, args[0], env.Environment, AuthMigrationFinalizeOpts{
 			Yes:                         yes,
@@ -95,8 +100,8 @@ var serviceAuthMigrationCancelCmd = &cobra.Command{
 			return err
 		}
 		yes, _ := cmd.Flags().GetBool("yes")
-		cleanup, _ := cmd.Flags().GetBool("cleanup-trust-policies")
-		ackMissingKey, _ := cmd.Flags().GetBool("acknowledge-missing-api-key")
+		cleanup, _ := cmd.Flags().GetBool(flagCleanupTrustPolicies)
+		ackMissingKey, _ := cmd.Flags().GetBool(flagAcknowledgeMissingAPIKey)
 		noticeIfDefaultEnvironmentForArg(env, args[0])
 		return RunServiceAuthMigrationCancel(cmd.Context(), env, env.Client, args[0], env.Environment, AuthMigrationFinalizeOpts{
 			Yes:                         yes,
@@ -314,8 +319,8 @@ func init() {
 	serviceAuthMigrationStartCmd.Flags().String("target", "", "Target auth mode: wif or api_key (required)")
 	for _, c := range []*cobra.Command{serviceAuthMigrationCompleteCmd, serviceAuthMigrationCancelCmd} {
 		c.Flags().Bool("yes", false, "Skip the confirmation prompt")
-		c.Flags().Bool("cleanup-trust-policies", false, "Atomically delete service-scoped trust policies when finalizing to api_key")
-		c.Flags().Bool("acknowledge-missing-api-key", false, "Proceed finalizing to api_key even when the service has no active backend API key")
+		c.Flags().Bool(flagCleanupTrustPolicies, false, "Atomically delete service-scoped trust policies when finalizing to api_key")
+		c.Flags().Bool(flagAcknowledgeMissingAPIKey, false, "Proceed finalizing to api_key even when the service has no active backend API key")
 	}
 	serviceAuthMigrationExtendCmd.Flags().Int("days", 0, "Additional days to add to the migration deadline (required, >= 1)")
 
