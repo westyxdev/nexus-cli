@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -186,13 +187,55 @@ func TestAuthMigrationEndpoints(t *testing.T) {
 	if err := c.ExtendAuthMigration(ctx, "svc-1", 7); err != nil {
 		t.Fatalf("ExtendAuthMigration: %v", err)
 	}
-	if err := c.CompleteAuthMigration(ctx, "svc-1"); err != nil {
+	if err := c.CompleteAuthMigration(ctx, "svc-1", api.AuthMigrationFinalizeRequest{
+		CleanupServiceTrustPolicies: true,
+		AcknowledgeMissingAPIKey:    true,
+	}); err != nil {
 		t.Fatalf("CompleteAuthMigration: %v", err)
 	}
-	if err := c.CancelAuthMigration(ctx, "svc-1"); err != nil {
+	if err := c.CancelAuthMigration(ctx, "svc-1", api.AuthMigrationFinalizeRequest{}); err != nil {
 		t.Fatalf("CancelAuthMigration: %v", err)
 	}
 	if len(seen) != 5 {
 		t.Fatalf("expected 5 calls, got %v", seen)
+	}
+}
+
+func TestAuthMigrationFinalize_FlagsAnd412MissingAPIKey(t *testing.T) {
+	var gotBody api.AuthMigrationFinalizeRequest
+	return412 := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&gotBody) //nolint:errcheck
+		if return412 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusPreconditionFailed)
+			json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				"error":                       "missing_active_api_key",
+				"missing_api_key_service_ids": []string{"svc-1"},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	c := api.NewClient(srv.URL, srv.Client())
+	ctx := context.Background()
+
+	err := c.CompleteAuthMigration(ctx, "svc-1", api.AuthMigrationFinalizeRequest{
+		CleanupServiceTrustPolicies: true,
+		AcknowledgeMissingAPIKey:    true,
+	})
+	if err != nil {
+		t.Fatalf("CompleteAuthMigration: %v", err)
+	}
+	if !gotBody.CleanupServiceTrustPolicies || !gotBody.AcknowledgeMissingAPIKey {
+		t.Fatalf("expected both finalize flags in body, got %+v", gotBody)
+	}
+
+	return412 = true
+	err = c.CancelAuthMigration(ctx, "svc-1", api.AuthMigrationFinalizeRequest{})
+	if !errors.Is(err, api.ErrMissingActiveAPIKey) {
+		t.Fatalf("expected ErrMissingActiveAPIKey on 412, got %v", err)
 	}
 }

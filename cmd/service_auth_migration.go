@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -12,13 +13,20 @@ import (
 	"github.com/westyxdev/nexus-cli/internal/output"
 )
 
+// AuthMigrationFinalizeOpts holds CLI flags for auth-migration complete and cancel.
+type AuthMigrationFinalizeOpts struct {
+	Yes                         bool
+	CleanupServiceTrustPolicies bool
+	AcknowledgeMissingAPIKey    bool
+}
+
 // AuthMigrationAPI is the seam the service auth-migration commands depend on.
 type AuthMigrationAPI interface {
 	GetService(ctx context.Context, idOrName, projectID, environment string) (api.Service, error)
 	GetAuthMigration(ctx context.Context, serviceID string) (api.AuthMigrationStatus, error)
 	StartAuthMigration(ctx context.Context, serviceID, target string) error
-	CompleteAuthMigration(ctx context.Context, serviceID string) error
-	CancelAuthMigration(ctx context.Context, serviceID string) error
+	CompleteAuthMigration(ctx context.Context, serviceID string, opts api.AuthMigrationFinalizeRequest) error
+	CancelAuthMigration(ctx context.Context, serviceID string, opts api.AuthMigrationFinalizeRequest) error
 	ExtendAuthMigration(ctx context.Context, serviceID string, additionalDays int) error
 }
 
@@ -66,8 +74,14 @@ var serviceAuthMigrationCompleteCmd = &cobra.Command{
 			return err
 		}
 		yes, _ := cmd.Flags().GetBool("yes")
+		cleanup, _ := cmd.Flags().GetBool("cleanup-trust-policies")
+		ackMissingKey, _ := cmd.Flags().GetBool("acknowledge-missing-api-key")
 		noticeIfDefaultEnvironmentForArg(env, args[0])
-		return RunServiceAuthMigrationComplete(cmd.Context(), env, env.Client, args[0], env.Environment, yes)
+		return RunServiceAuthMigrationComplete(cmd.Context(), env, env.Client, args[0], env.Environment, AuthMigrationFinalizeOpts{
+			Yes:                         yes,
+			CleanupServiceTrustPolicies: cleanup,
+			AcknowledgeMissingAPIKey:    ackMissingKey,
+		})
 	},
 }
 
@@ -80,8 +94,15 @@ var serviceAuthMigrationCancelCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		yes, _ := cmd.Flags().GetBool("yes")
+		cleanup, _ := cmd.Flags().GetBool("cleanup-trust-policies")
+		ackMissingKey, _ := cmd.Flags().GetBool("acknowledge-missing-api-key")
 		noticeIfDefaultEnvironmentForArg(env, args[0])
-		return RunServiceAuthMigrationCancel(cmd.Context(), env, env.Client, args[0], env.Environment)
+		return RunServiceAuthMigrationCancel(cmd.Context(), env, env.Client, args[0], env.Environment, AuthMigrationFinalizeOpts{
+			Yes:                         yes,
+			CleanupServiceTrustPolicies: cleanup,
+			AcknowledgeMissingAPIKey:    ackMissingKey,
+		})
 	},
 }
 
@@ -161,8 +182,18 @@ func RunServiceAuthMigrationStart(ctx context.Context, env *Env, mapi AuthMigrat
 	return nil
 }
 
+func formatAuthMigrationFinalizeError(action, serviceName string, err error) error {
+	if errors.Is(err, api.ErrMissingActiveAPIKey) {
+		return fmt.Errorf(
+			"✗ cannot %s auth migration for %s: %w (create a backend API key first or re-run with --acknowledge-missing-api-key)",
+			action, serviceName, err,
+		)
+	}
+	return fmt.Errorf("✗ %w", err)
+}
+
 // RunServiceAuthMigrationComplete finalizes an active migration after confirmation.
-func RunServiceAuthMigrationComplete(ctx context.Context, env *Env, mapi AuthMigrationAPI, idOrName, envFilter string, yes bool) error {
+func RunServiceAuthMigrationComplete(ctx context.Context, env *Env, mapi AuthMigrationAPI, idOrName, envFilter string, opts AuthMigrationFinalizeOpts) error {
 	svc, err := resolveMigrationService(ctx, env, mapi, idOrName, envFilter)
 	if err != nil {
 		return err
@@ -172,7 +203,7 @@ func RunServiceAuthMigrationComplete(ctx context.Context, env *Env, mapi AuthMig
 		promptOut = env.Err
 	}
 	proceed, gerr := Gate(env.In, promptOut, GateOpts{
-		Yes:         yes,
+		Yes:         opts.Yes,
 		Default:     false,
 		Prompt:      fmt.Sprintf("Complete auth migration for %s and disable the previous auth mode?", svc.Name),
 		NoTTYReason: fmt.Sprintf("Refusing to complete auth migration for %s without --yes.", svc.Name),
@@ -183,8 +214,12 @@ func RunServiceAuthMigrationComplete(ctx context.Context, env *Env, mapi AuthMig
 	if !proceed {
 		return nil
 	}
-	if err := mapi.CompleteAuthMigration(ctx, svc.ID); err != nil {
-		return fmt.Errorf("✗ %w", err)
+	req := api.AuthMigrationFinalizeRequest{
+		CleanupServiceTrustPolicies: opts.CleanupServiceTrustPolicies,
+		AcknowledgeMissingAPIKey:    opts.AcknowledgeMissingAPIKey,
+	}
+	if err := mapi.CompleteAuthMigration(ctx, svc.ID, req); err != nil {
+		return formatAuthMigrationFinalizeError("complete", svc.Name, err)
 	}
 	if !env.Quiet {
 		if env.Format == "json" {
@@ -199,13 +234,35 @@ func RunServiceAuthMigrationComplete(ctx context.Context, env *Env, mapi AuthMig
 }
 
 // RunServiceAuthMigrationCancel cancels an active migration and reverts to source mode.
-func RunServiceAuthMigrationCancel(ctx context.Context, env *Env, mapi AuthMigrationAPI, idOrName, envFilter string) error {
+func RunServiceAuthMigrationCancel(ctx context.Context, env *Env, mapi AuthMigrationAPI, idOrName, envFilter string, opts AuthMigrationFinalizeOpts) error {
 	svc, err := resolveMigrationService(ctx, env, mapi, idOrName, envFilter)
 	if err != nil {
 		return err
 	}
-	if err := mapi.CancelAuthMigration(ctx, svc.ID); err != nil {
-		return fmt.Errorf("✗ %w", err)
+	if opts.CleanupServiceTrustPolicies {
+		promptOut := env.Out
+		if env.Format == "json" && env.Err != nil {
+			promptOut = env.Err
+		}
+		proceed, gerr := Gate(env.In, promptOut, GateOpts{
+			Yes:         opts.Yes,
+			Default:     false,
+			Prompt:      fmt.Sprintf("Cancel auth migration for %s and irreversibly delete its service trust policies?", svc.Name),
+			NoTTYReason: fmt.Sprintf("Refusing to delete service trust policies for %s without --yes.", svc.Name),
+		})
+		if gerr != nil {
+			return gerr
+		}
+		if !proceed {
+			return nil
+		}
+	}
+	req := api.AuthMigrationFinalizeRequest{
+		CleanupServiceTrustPolicies: opts.CleanupServiceTrustPolicies,
+		AcknowledgeMissingAPIKey:    opts.AcknowledgeMissingAPIKey,
+	}
+	if err := mapi.CancelAuthMigration(ctx, svc.ID, req); err != nil {
+		return formatAuthMigrationFinalizeError("cancel", svc.Name, err)
 	}
 	if !env.Quiet {
 		if env.Format == "json" {
@@ -255,7 +312,11 @@ func init() {
 		c.Flags().String("env", "", "Disambiguate a service name that exists in multiple environments")
 	}
 	serviceAuthMigrationStartCmd.Flags().String("target", "", "Target auth mode: wif or api_key (required)")
-	serviceAuthMigrationCompleteCmd.Flags().Bool("yes", false, "Skip the confirmation prompt")
+	for _, c := range []*cobra.Command{serviceAuthMigrationCompleteCmd, serviceAuthMigrationCancelCmd} {
+		c.Flags().Bool("yes", false, "Skip the confirmation prompt")
+		c.Flags().Bool("cleanup-trust-policies", false, "Atomically delete service-scoped trust policies when finalizing to api_key")
+		c.Flags().Bool("acknowledge-missing-api-key", false, "Proceed finalizing to api_key even when the service has no active backend API key")
+	}
 	serviceAuthMigrationExtendCmd.Flags().Int("days", 0, "Additional days to add to the migration deadline (required, >= 1)")
 
 	serviceAuthMigrationCmd.AddCommand(
