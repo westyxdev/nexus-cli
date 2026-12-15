@@ -327,8 +327,16 @@ func TestServiceAuthMigration_Lifecycle(t *testing.T) {
 	if !fake.cancelled || !fake.lastFinalizeReq.CleanupServiceTrustPolicies || fake.lastFinalizeReq.AcknowledgeMissingAPIKey {
 		t.Errorf("expected cancel with cleanup flag, got cancelled=%v req=%+v", fake.cancelled, fake.lastFinalizeReq)
 	}
+}
 
-	fake.finalizeErr = api.ErrMissingActiveAPIKey
+func TestServiceAuthMigration_MissingAPIKeyGuidance(t *testing.T) {
+	fake := &fakeWIFAPI{
+		svc:         api.Service{ID: "svc-1", Name: "payments"},
+		finalizeErr: api.ErrMissingActiveAPIKey,
+	}
+	var out bytes.Buffer
+	env := &cmd.Env{ProjectID: "proj-1", Format: "table", Out: &out}
+
 	err := cmd.RunServiceAuthMigrationComplete(context.Background(), env, fake, "payments", "prod", cmd.AuthMigrationFinalizeOpts{Yes: true})
 	if err == nil || !strings.Contains(err.Error(), "--acknowledge-missing-api-key") {
 		t.Fatalf("expected actionable missing-key guidance on complete, got %v", err)
