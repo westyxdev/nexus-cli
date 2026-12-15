@@ -2,10 +2,17 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	neturl "net/url"
+	"strings"
 )
+
+// ErrMissingActiveAPIKey is returned when finalizing to api_key fails with HTTP 412 missing_active_api_key.
+var ErrMissingActiveAPIKey = errors.New("service has no active backend API key")
 
 // TrustPolicyScope identifies whether a trust policy belongs to a service or a project.
 type TrustPolicyScope string
@@ -42,6 +49,12 @@ type TrustPolicyRequest struct {
 	PermissionScope  string          `json:"permission_scope,omitempty"`
 	EnvironmentScope string          `json:"environment_scope,omitempty"`
 	Description      *string         `json:"description,omitempty"`
+}
+
+// AuthMigrationFinalizeRequest carries optional flags for auth-migration complete and cancel.
+type AuthMigrationFinalizeRequest struct {
+	CleanupServiceTrustPolicies bool `json:"cleanup_service_trust_policies,omitempty"`
+	AcknowledgeMissingAPIKey    bool `json:"acknowledge_missing_api_key,omitempty"`
 }
 
 // AuthMigrationStatus is the response from GET /v1/admin/services/{id}/auth-migration.
@@ -136,16 +149,42 @@ func (c *Client) StartAuthMigration(ctx context.Context, serviceID, target strin
 	return c.doNoContent(ctx, http.MethodPost, u, map[string]string{"target": target})
 }
 
+func (c *Client) doAuthMigrationFinalize(ctx context.Context, endpoint string, opts AuthMigrationFinalizeRequest) error {
+	var payload any
+	if opts.CleanupServiceTrustPolicies || opts.AcknowledgeMissingAPIKey {
+		payload = opts
+	}
+	resp, err := c.send(ctx, http.MethodPost, endpoint, payload)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	if resp.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		var body struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(b, &body) == nil && body.Error == "missing_active_api_key" {
+			return fmt.Errorf("%w: %s", ErrMissingActiveAPIKey, strings.TrimSpace(string(b)))
+		}
+	}
+	return fmt.Errorf("%s %s: server returned %d: %s",
+		resp.Request.Method, resp.Request.URL.Path, resp.StatusCode, string(b))
+}
+
 // CompleteAuthMigration finalizes an active migration and switches the service exclusively to the target mode.
-func (c *Client) CompleteAuthMigration(ctx context.Context, serviceID string) error {
+func (c *Client) CompleteAuthMigration(ctx context.Context, serviceID string, opts AuthMigrationFinalizeRequest) error {
 	u := fmt.Sprintf("%s/v1/admin/services/%s/auth-migration/complete", c.base, neturl.PathEscape(serviceID))
-	return c.doNoContent(ctx, http.MethodPost, u, nil)
+	return c.doAuthMigrationFinalize(ctx, u, opts)
 }
 
 // CancelAuthMigration aborts an active migration and reverts the service to its source mode.
-func (c *Client) CancelAuthMigration(ctx context.Context, serviceID string) error {
+func (c *Client) CancelAuthMigration(ctx context.Context, serviceID string, opts AuthMigrationFinalizeRequest) error {
 	u := fmt.Sprintf("%s/v1/admin/services/%s/auth-migration/cancel", c.base, neturl.PathEscape(serviceID))
-	return c.doNoContent(ctx, http.MethodPost, u, nil)
+	return c.doAuthMigrationFinalize(ctx, u, opts)
 }
 
 // ExtendAuthMigration extends an active migration deadline by additionalDays.

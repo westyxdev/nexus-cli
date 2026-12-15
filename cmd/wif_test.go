@@ -30,6 +30,8 @@ type fakeWIFAPI struct {
 	extendedDays    int
 	completed       bool
 	cancelled       bool
+	lastFinalizeReq api.AuthMigrationFinalizeRequest
+	finalizeErr     error
 }
 
 func (f *fakeWIFAPI) GetService(_ context.Context, _, _, _ string) (api.Service, error) {
@@ -88,14 +90,16 @@ func (f *fakeWIFAPI) StartAuthMigration(_ context.Context, _, target string) err
 	return nil
 }
 
-func (f *fakeWIFAPI) CompleteAuthMigration(_ context.Context, _ string) error {
+func (f *fakeWIFAPI) CompleteAuthMigration(_ context.Context, _ string, opts api.AuthMigrationFinalizeRequest) error {
 	f.completed = true
-	return nil
+	f.lastFinalizeReq = opts
+	return f.finalizeErr
 }
 
-func (f *fakeWIFAPI) CancelAuthMigration(_ context.Context, _ string) error {
+func (f *fakeWIFAPI) CancelAuthMigration(_ context.Context, _ string, opts api.AuthMigrationFinalizeRequest) error {
 	f.cancelled = true
-	return nil
+	f.lastFinalizeReq = opts
+	return f.finalizeErr
 }
 
 func (f *fakeWIFAPI) ExtendAuthMigration(_ context.Context, _ string, additionalDays int) error {
@@ -302,19 +306,36 @@ func TestServiceAuthMigration_Lifecycle(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := cmd.RunServiceAuthMigrationComplete(context.Background(), env, fake, "payments", "prod", true); err != nil {
+	if err := cmd.RunServiceAuthMigrationComplete(context.Background(), env, fake, "payments", "prod", cmd.AuthMigrationFinalizeOpts{
+		Yes:                         true,
+		CleanupServiceTrustPolicies: true,
+		AcknowledgeMissingAPIKey:    true,
+	}); err != nil {
 		t.Fatalf("complete error: %v", err)
 	}
-	if !fake.completed {
-		t.Error("expected complete to be called")
+	if !fake.completed || !fake.lastFinalizeReq.CleanupServiceTrustPolicies || !fake.lastFinalizeReq.AcknowledgeMissingAPIKey {
+		t.Errorf("expected complete with flags, got completed=%v req=%+v", fake.completed, fake.lastFinalizeReq)
 	}
 
 	out.Reset()
-	if err := cmd.RunServiceAuthMigrationCancel(context.Background(), env, fake, "payments", "prod"); err != nil {
+	if err := cmd.RunServiceAuthMigrationCancel(context.Background(), env, fake, "payments", "prod", cmd.AuthMigrationFinalizeOpts{
+		Yes:                         true,
+		CleanupServiceTrustPolicies: true,
+	}); err != nil {
 		t.Fatalf("cancel error: %v", err)
 	}
-	if !fake.cancelled {
-		t.Error("expected cancel to be called")
+	if !fake.cancelled || !fake.lastFinalizeReq.CleanupServiceTrustPolicies || fake.lastFinalizeReq.AcknowledgeMissingAPIKey {
+		t.Errorf("expected cancel with cleanup flag, got cancelled=%v req=%+v", fake.cancelled, fake.lastFinalizeReq)
+	}
+
+	fake.finalizeErr = api.ErrMissingActiveAPIKey
+	err := cmd.RunServiceAuthMigrationComplete(context.Background(), env, fake, "payments", "prod", cmd.AuthMigrationFinalizeOpts{Yes: true})
+	if err == nil || !strings.Contains(err.Error(), "--acknowledge-missing-api-key") {
+		t.Fatalf("expected actionable missing-key guidance on complete, got %v", err)
+	}
+	err = cmd.RunServiceAuthMigrationCancel(context.Background(), env, fake, "payments", "prod", cmd.AuthMigrationFinalizeOpts{})
+	if err == nil || !strings.Contains(err.Error(), "--acknowledge-missing-api-key") {
+		t.Fatalf("expected actionable missing-key guidance on cancel, got %v", err)
 	}
 }
 
