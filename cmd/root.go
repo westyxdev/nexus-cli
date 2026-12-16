@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/westyxdev/nexus-cli/internal/clierror"
+	"github.com/westyxdev/nexus-cli/internal/config"
 	"github.com/westyxdev/nexus-cli/internal/selfupdate"
 	"github.com/westyxdev/nexus-cli/internal/semverx"
 	"github.com/westyxdev/nexus-cli/internal/termx"
@@ -18,9 +19,10 @@ import (
 )
 
 var (
-	updateChecker  *updatecheck.Checker
-	updateDeadline time.Time
-	cachedEntry    *updatecheck.CacheEntry
+	updateChecker   *updatecheck.Checker
+	updateDeadline  time.Time
+	cachedEntry     *updatecheck.CacheEntry
+	updateCachePath string
 )
 
 var rootCmd = &cobra.Command{
@@ -129,51 +131,82 @@ func registerDeprecationWarning(cmd *cobra.Command) {
 }
 
 func registerBackgroundFetch(cmd *cobra.Command) {
-	// Background fetch: gated on TTY, env vars, command name, and 24h cache TTL.
-	isTTY := termx.IsTerminal(os.Stdout)
-	noUpdateCheck := os.Getenv("WESTYX_NO_UPDATE_CHECK") != ""
-	hasToken := os.Getenv("WESTYX_TOKEN") != ""
-	if updatecheck.ShouldFetch(isTTY, noUpdateCheck, hasToken, cmd.Name()) {
-		cachePath, err := versionCachePath()
-		if err == nil {
-			existing, _ := updatecheck.ReadCache(cachePath)
-			if existing != nil {
-				cachedEntry = existing
-			}
-			// Only fetch if cache is stale or missing.
-			if existing == nil || !updatecheck.IsFresh(*existing, time.Now()) {
-				registerStartFetch(cmd, cachePath)
-			}
+	updateChecker = nil
+	cachedEntry = nil
+	updateCachePath = ""
+
+	opts := updatecheck.FetchOptions{
+		IsTTY:         termx.IsTerminal(os.Stdout),
+		NoUpdateCheck: os.Getenv("WESTYX_NO_UPDATE_CHECK") != "",
+		ClosedNetwork: updatecheck.IsClosedNetwork(os.Getenv("WESTYX_CLOSED_NETWORK")),
+		HasToken:      os.Getenv("WESTYX_TOKEN") != "",
+		HasUpdateURL:  os.Getenv("WESTYX_UPDATE_URL") != "",
+		CmdName:       cmd.Name(),
+	}
+	// Short-circuit before touching config.json when local gates already skip fetching.
+	if !updatecheck.ShouldFetch(opts) {
+		return
+	}
+	if !opts.HasUpdateURL {
+		store, _ := config.Open()
+		opts.Endpoint = resolveEndpointOverride(cmd, store)
+		if !updatecheck.ShouldFetch(opts) {
+			return
 		}
+	}
+	cachePath, err := versionCachePath()
+	if err != nil {
+		return
+	}
+	existing, _ := updatecheck.ReadCache(cachePath)
+	if existing != nil {
+		cachedEntry = existing
+	}
+	updateCachePath = cachePath
+	// Only fetch if cache is stale or missing.
+	if existing == nil || !updatecheck.IsFresh(*existing, time.Now()) {
+		registerStartFetch(cmd, cachePath, existing)
 	}
 }
 
-func registerStartFetch(cmd *cobra.Command, cachePath string) {
+func registerStartFetch(cmd *cobra.Command, cachePath string, prev *updatecheck.CacheEntry) {
 	origin := os.Getenv("WESTYX_UPDATE_URL")
 	if origin == "" {
 		origin = selfupdate.DefaultOrigin
 	}
 	manifestURL := updatecheck.StableManifestURL(origin)
 	updateDeadline = time.Now().Add(2 * time.Second)
-	updateChecker = updatecheck.StartChecker(cmd.Context(), http.DefaultClient, manifestURL, cachePath)
+	client := &http.Client{Timeout: updatecheck.FetchTimeout}
+	updateChecker = updatecheck.StartChecker(cmd.Context(), client, manifestURL, cachePath, prev)
 }
 
 func registerPostRunE(cmd *cobra.Command, _ []string) error {
 	var entry *updatecheck.CacheEntry
+	fetched := updateChecker != nil
 
-	if updateChecker != nil {
+	if fetched {
 		// Harvest the goroutine result within the remaining 2s budget.
 		entry = updateChecker.Wait(updateDeadline)
 		updateChecker = nil
 	}
 
-	// Fall back to the cache read from pre-run (or re-read if no fetch was launched).
-	if entry == nil {
-		entry = cachedEntry
-	}
+	prev := cachedEntry
+	cachePath := updateCachePath
 	cachedEntry = nil
+	updateCachePath = ""
 
-	if entry == nil || semverx.Compare(rootCmd.Version, entry.LatestVersion) >= 0 {
+	if fetched && entry == nil {
+		if cachePath != "" {
+			_ = updatecheck.WriteNegativeCache(cachePath, prev, time.Now())
+		}
+		return nil
+	}
+
+	if !fetched {
+		entry = prev
+	}
+
+	if entry == nil || entry.Failed || semverx.Compare(rootCmd.Version, entry.LatestVersion) >= 0 {
 		return nil
 	}
 	execPath, err := resolveExecPath()

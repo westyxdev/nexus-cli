@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -57,11 +58,7 @@ func newEnv(cmd *cobra.Command) (*Env, error) {
 		return nil, err
 	}
 
-	endpointOverride, _ := cmd.Flags().GetString("endpoint")
-	if endpointOverride == "" {
-		endpointOverride = os.Getenv("WESTYX_ENDPOINT")
-	}
-	ep, err := endpoint.Resolve(endpointOverride)
+	ep, err := endpoint.Resolve(resolveEndpointOverride(cmd, store))
 	if err != nil {
 		return nil, err
 	}
@@ -172,4 +169,23 @@ func resolveProjectName(ctx context.Context, lookup contextLookup, errOut io.Wri
 func isUUID(s string) bool {
 	_, err := uuid.Parse(s)
 	return err == nil
+}
+
+// resolveEndpointOverride resolves the API endpoint override in precedence order:
+// --endpoint flag > WESTYX_ENDPOINT env var > persisted cfg.Endpoint > "" (default SaaS).
+func resolveEndpointOverride(cmd *cobra.Command, store *config.Store) string {
+	if cmd != nil {
+		if flagVal, _ := cmd.Flags().GetString("endpoint"); strings.TrimSpace(flagVal) != "" {
+			return strings.TrimSpace(flagVal)
+		}
+	}
+	if envVal := strings.TrimSpace(os.Getenv("WESTYX_ENDPOINT")); envVal != "" {
+		return envVal
+	}
+	if store != nil {
+		if cfg, err := store.Load(); err == nil && strings.TrimSpace(cfg.Endpoint) != "" {
+			return strings.TrimSpace(cfg.Endpoint)
+		}
+	}
+	return ""
 }
