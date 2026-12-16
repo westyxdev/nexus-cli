@@ -31,17 +31,20 @@ var loginCmd = &cobra.Command{
 		force, _ := cmd.Flags().GetBool("force")
 		noBrowser, _ := cmd.Flags().GetBool("no-browser")
 
-		endpointOverride, _ := cmd.Flags().GetString("endpoint")
-		if endpointOverride == "" {
-			endpointOverride = os.Getenv("WESTYX_ENDPOINT")
-		}
-		ep, err := endpoint.Resolve(endpointOverride)
-		if err != nil {
-			return err
-		}
 		store, err := config.Open()
 		if err != nil {
 			return err
+		}
+
+		ep, err := endpoint.Resolve(resolveEndpointOverride(cmd, store))
+		if err != nil {
+			return err
+		}
+
+		var persistEndpoint string
+		if cmd.Flags().Changed("endpoint") {
+			flagVal, _ := cmd.Flags().GetString("endpoint")
+			persistEndpoint = strings.TrimRight(strings.TrimSpace(flagVal), "/")
 		}
 
 		var doAuth AuthFn
@@ -56,13 +59,32 @@ var loginCmd = &cobra.Command{
 		}
 
 		configDir := store.Path()[:len(store.Path())-len("/config.json")]
-		return RunLogin(cmd.Context(), ep, doAuth, configDir, os.Stdout, os.Stderr, force)
+		return RunLoginWithOptions(cmd.Context(), LoginOptions{
+			Endpoint:        ep,
+			DoAuth:          doAuth,
+			ConfigDir:       configDir,
+			Out:             os.Stdout,
+			ErrOut:          os.Stderr,
+			Force:           force,
+			PersistEndpoint: persistEndpoint,
+		})
 	},
 }
 
 func init() {
 	loginCmd.Flags().Bool("force", false, "Overwrite existing credentials without confirmation")
 	rootCmd.AddCommand(loginCmd)
+}
+
+// LoginOptions configures RunLoginWithOptions.
+type LoginOptions struct {
+	Endpoint        endpoint.Config
+	DoAuth          AuthFn
+	ConfigDir       string
+	Out             io.Writer
+	ErrOut          io.Writer
+	Force           bool
+	PersistEndpoint string
 }
 
 // RunLogin is the testable entry point for the login command.
@@ -75,7 +97,20 @@ func RunLogin(
 	out, errOut io.Writer,
 	force bool,
 ) error {
-	store, err := config.OpenAt(configDir)
+	return RunLoginWithOptions(ctx, LoginOptions{
+		Endpoint:  ep,
+		DoAuth:    doAuth,
+		ConfigDir: configDir,
+		Out:       out,
+		ErrOut:    errOut,
+		Force:     force,
+	})
+}
+
+// RunLoginWithOptions executes the login flow and optionally persists an
+// explicit --endpoint override into config.json.
+func RunLoginWithOptions(ctx context.Context, opts LoginOptions) error {
+	store, err := config.OpenAt(opts.ConfigDir)
 	if err != nil {
 		return err
 	}
@@ -86,7 +121,7 @@ func RunLogin(
 	}
 
 	// Check for existing credentials.
-	proceed, err := loginConfirmOverwrite(out, cfg, force)
+	proceed, err := loginConfirmOverwrite(opts.Out, cfg, opts.Force)
 	if err != nil {
 		return err
 	}
@@ -95,14 +130,14 @@ func RunLogin(
 	}
 
 	// Run the OAuth flow (PKCE or device, determined by caller).
-	tokens, err := doAuth(ctx, ep)
+	tokens, err := opts.DoAuth(ctx, opts.Endpoint)
 	if err != nil {
 		return err
 	}
 
 	// Fetch tenants with a bare client (no refresh transport - tokens are fresh).
 	client := &http.Client{Timeout: 10 * time.Second}
-	tenants, err := fetchJSON[api.Tenant](ctx, client, ep.APIBase+"/v1/admin/tenants", tokens.AccessToken, "")
+	tenants, err := fetchJSON[api.Tenant](ctx, client, opts.Endpoint.APIBase+"/v1/admin/tenants", tokens.AccessToken, "")
 	if err != nil {
 		return err
 	}
@@ -110,7 +145,7 @@ func RunLogin(
 	// Resolve active tenant: preserve prior or auto-pick alphabetically.
 	activeTenant := pickPreferred(tenants, cfg.Context.Tenant.ID)
 
-	activeProject, err := loginResolveProject(ctx, client, ep, tokens.AccessToken, activeTenant.ID, cfg.Context.Project.ID)
+	activeProject, err := loginResolveProject(ctx, client, opts.Endpoint, tokens.AccessToken, activeTenant.ID, cfg.Context.Project.ID)
 	if err != nil {
 		return err
 	}
@@ -126,11 +161,14 @@ func RunLogin(
 		Tenant:  config.NamedRef{ID: activeTenant.ID, Name: activeTenant.Name},
 		Project: activeProject,
 	}
+	if normalized := strings.TrimRight(strings.TrimSpace(opts.PersistEndpoint), "/"); normalized != "" {
+		cfg.Endpoint = normalized
+	}
 	if err := store.Save(cfg); err != nil {
 		return err
 	}
 
-	loginPrintResult(out, errOut, tokens.UserEmail, activeTenant, activeProject)
+	loginPrintResult(opts.Out, opts.ErrOut, tokens.UserEmail, activeTenant, activeProject)
 	return nil
 }
 

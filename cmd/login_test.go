@@ -262,6 +262,66 @@ func TestLogin_DeviceFlow_WritesTokensOnSuccess(t *testing.T) {
 	}
 }
 
+func TestLogin_PersistsEndpointOnlyWhenExplicit(t *testing.T) {
+	t.Run("explicit --endpoint persists trimmed URL", func(t *testing.T) {
+		h := newLoginHarness(t,
+			[]map[string]any{{"id": "t-1", "name": "Acme", "tenant_role": "owner"}},
+			[]map[string]any{},
+		)
+
+		var out, errOut bytes.Buffer
+		err := cmd.RunLoginWithOptions(context.Background(), cmd.LoginOptions{
+			Endpoint:        h.ep,
+			DoAuth:          h.doAuth,
+			ConfigDir:       h.configDir,
+			Out:             &out,
+			ErrOut:          &errOut,
+			PersistEndpoint: "https://nexus.corp.internal/",
+		})
+		if err != nil {
+			t.Fatalf("RunLoginWithOptions error: %v", err)
+		}
+
+		cfg, err := h.store(t).Load()
+		if err != nil {
+			t.Fatalf("Load config: %v", err)
+		}
+		if cfg.Endpoint != "https://nexus.corp.internal" {
+			t.Errorf("cfg.Endpoint = %q, want https://nexus.corp.internal", cfg.Endpoint)
+		}
+	})
+
+	t.Run("temporary env override does not overwrite persisted endpoint", func(t *testing.T) {
+		h := newLoginHarness(t,
+			[]map[string]any{{"id": "t-1", "name": "Acme", "tenant_role": "owner"}},
+			[]map[string]any{},
+		)
+		if err := h.store(t).Save(&config.Config{Endpoint: "https://saved.corp.internal"}); err != nil {
+			t.Fatalf("seed config: %v", err)
+		}
+
+		var out, errOut bytes.Buffer
+		err := cmd.RunLoginWithOptions(context.Background(), cmd.LoginOptions{
+			Endpoint:  h.ep,
+			DoAuth:    h.doAuth,
+			ConfigDir: h.configDir,
+			Out:       &out,
+			ErrOut:    &errOut,
+		})
+		if err != nil {
+			t.Fatalf("RunLoginWithOptions error: %v", err)
+		}
+
+		cfg, err := h.store(t).Load()
+		if err != nil {
+			t.Fatalf("Load config: %v", err)
+		}
+		if cfg.Endpoint != "https://saved.corp.internal" {
+			t.Errorf("cfg.Endpoint = %q, want preserved https://saved.corp.internal", cfg.Endpoint)
+		}
+	})
+}
+
 // Compile-time check that RunLogin is exported with expected signature.
 var _ = cmd.RunLogin
 var _ io.Writer

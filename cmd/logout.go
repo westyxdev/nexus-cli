@@ -28,11 +28,7 @@ var logoutCmd = &cobra.Command{
 			return err
 		}
 		configDir := store.Path()[:len(store.Path())-len("/config.json")]
-		endpointOverride, _ := cmd.Flags().GetString("endpoint")
-		if endpointOverride == "" {
-			endpointOverride = os.Getenv("WESTYX_ENDPOINT")
-		}
-		ep, err := endpoint.Resolve(endpointOverride)
+		ep, err := endpoint.Resolve(resolveEndpointOverride(cmd, store))
 		if err != nil {
 			return err
 		}
