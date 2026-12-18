@@ -431,24 +431,22 @@ func serviceIDByName(services []wxfile.Service, name string) string {
 	return ""
 }
 
-const serviceTypeMobile = "mobile"
-
 func serviceKind(typ string) string {
 	switch typ {
-	case "frontend":
-		return "frontend"
-	case serviceTypeMobile:
-		return serviceTypeMobile
+	case serviceKindFrontend:
+		return serviceKindFrontend
+	case serviceKindMobile:
+		return serviceKindMobile
 	default:
-		return "backend"
+		return serviceKindBackend
 	}
 }
 
 var validServiceTypes = map[string]bool{
-	"backend":         true,
-	"frontend":        true,
-	serviceTypeMobile: true,
-	"umbrella":        true,
+	serviceKindBackend:  true,
+	serviceKindFrontend: true,
+	serviceKindMobile:   true,
+	"umbrella":          true,
 }
 
 func validateServices(services []wxfile.Service) []string {
@@ -471,7 +469,7 @@ func validateServices(services []wxfile.Service) []string {
 func validateMobileSecrets(services []wxfile.Service, resources []wxfile.Resource) []string {
 	mobileServices := make(map[string]bool)
 	for _, svc := range services {
-		if svc.Type == serviceTypeMobile && svc.Name != "" {
+		if svc.Type == serviceKindMobile && svc.Name != "" {
 			mobileServices[svc.Name] = true
 		}
 	}

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -219,7 +218,7 @@ func statusError(resp *http.Response) error {
 	b, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode == http.StatusBadRequest {
 		if msg := mapBadRequestReason(b); msg != "" {
-			return errors.New(msg)
+			return fmt.Errorf("%s %s: %s", resp.Request.Method, resp.Request.URL.Path, msg)
 		}
 	}
 	return fmt.Errorf("%s %s: server returned %d: %s",

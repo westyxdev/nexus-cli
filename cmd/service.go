@@ -11,7 +11,12 @@ import (
 	"github.com/westyxdev/nexus-cli/internal/output"
 )
 
-const serviceHeader = "ID\tNAME\tKIND\tENV\tENDPOINT\tUMBRELLA"
+const (
+	serviceHeader       = "ID\tNAME\tKIND\tENV\tENDPOINT\tUMBRELLA"
+	serviceKindBackend  = "backend"
+	serviceKindFrontend = "frontend"
+	serviceKindMobile   = "mobile"
+)
 
 // ServiceAPI is the seam the service commands depend on. *api.Client
 // satisfies it; tests substitute a fake.

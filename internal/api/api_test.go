@@ -604,7 +604,7 @@ func TestStatusError_MapsMobileBadRequestReasons(t *testing.T) {
 			call: func(c *api.Client) error {
 				return c.CreateSecret(context.Background(), "svc-1", "API_SECRET", "val")
 			},
-			wantMsgs: []string{"mobile_cannot_use_secrets", "cannot store secrets"},
+			wantMsgs: []string{"POST /v1/admin/services/svc-1/secrets:", "mobile_cannot_use_secrets", "cannot store secrets"},
 		},
 		{
 			name:    "mobile_cannot_use_wif",
@@ -613,7 +613,7 @@ func TestStatusError_MapsMobileBadRequestReasons(t *testing.T) {
 				_, err := c.CreateService(context.Background(), api.NewServiceRequest{Name: "ios", Kind: "mobile", AuthMode: "wif"})
 				return err
 			},
-			wantMsgs: []string{"mobile_cannot_use_wif", "WIF"},
+			wantMsgs: []string{"POST /v1/admin/services:", "mobile_cannot_use_wif", "WIF"},
 		},
 		{
 			name:    "mobile_cannot_use_sk_key",
@@ -622,7 +622,7 @@ func TestStatusError_MapsMobileBadRequestReasons(t *testing.T) {
 				_, err := c.CreateAPIKey(context.Background(), "proj-1", api.CreateAPIKeyRequest{Scope: "service", ServiceID: "svc-1", Capability: "backend"})
 				return err
 			},
-			wantMsgs: []string{"mobile_cannot_use_sk_key", "wxp_"},
+			wantMsgs: []string{"POST /v1/admin/projects/proj-1/keys:", "mobile_cannot_use_sk_key", "wxp_"},
 		},
 		{
 			name:    "unknown 400 keeps canonical statusError",

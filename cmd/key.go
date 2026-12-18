@@ -186,7 +186,7 @@ func validateCreateKeyOptions(opts KeyCreateOpts) (string, string, error) {
 	}
 
 	capability := opts.Capability
-	if capability != "" && capability != "backend" && capability != "frontend" {
+	if capability != "" && capability != serviceKindBackend && capability != serviceKindFrontend {
 		return "", "", clierror.ErrUsage(fmt.Sprintf("invalid --capability %q: must be backend or frontend", capability))
 	}
 	return keyScope, capability, nil
@@ -201,7 +201,7 @@ func applyServiceKeyTarget(ctx context.Context, env *Env, kapi KeyAPI, opts KeyC
 		return err
 	}
 	req.ServiceID = svc.ID
-	if svc.Kind == "mobile" && req.Capability == "backend" {
+	if svc.Kind == serviceKindMobile && req.Capability == serviceKindBackend {
 		return clierror.ErrUsage("mobile services cannot use backend (wxs_) API keys - use --capability frontend (wxp_)")
 	}
 	if req.Capability == "" {
@@ -216,10 +216,10 @@ func applyServiceKeyTarget(ctx context.Context, env *Env, kapi KeyAPI, opts KeyC
 
 func inferServiceKeyCapability(kind string) (string, error) {
 	switch kind {
-	case "backend":
-		return "backend", nil
-	case "frontend", "mobile":
-		return "frontend", nil
+	case serviceKindBackend:
+		return serviceKindBackend, nil
+	case serviceKindFrontend, serviceKindMobile:
+		return serviceKindFrontend, nil
 	default:
 		return "", clierror.ErrUsage(fmt.Sprintf("cannot infer --capability from service kind %q - pass --capability backend|frontend", kind))
 	}
@@ -234,7 +234,7 @@ func applyEnvKeyTarget(opts KeyCreateOpts, req *api.CreateAPIKeyRequest) error {
 	}
 	req.Env = opts.Env
 	if req.Capability == "" {
-		req.Capability = "backend"
+		req.Capability = serviceKindBackend
 	}
 	return nil
 }
@@ -247,7 +247,7 @@ func applyProjectKeyTarget(opts KeyCreateOpts, req *api.CreateAPIKeyRequest) err
 		return clierror.ErrUsage("--env cannot be used with --scope project")
 	}
 	if req.Capability == "" {
-		req.Capability = "backend"
+		req.Capability = serviceKindBackend
 	}
 	return nil
 }
