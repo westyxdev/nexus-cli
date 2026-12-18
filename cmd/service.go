@@ -240,7 +240,7 @@ func init() {
 
 	serviceCreateCmd.Flags().String("name", "", "Service name (required)")
 	serviceCreateCmd.Flags().String("env", "", "Environment the service belongs to (required)")
-	serviceCreateCmd.Flags().String("kind", "", "Service kind: backend (default), frontend, or shared (with --umbrella)")
+	serviceCreateCmd.Flags().String("kind", "", "Service kind: backend (default), frontend, mobile, or shared (with --umbrella)")
 	serviceCreateCmd.Flags().String("description", "", "Description, max 500 characters")
 	serviceCreateCmd.Flags().String("auth-mode", "", "Authentication mode: api_key (default) or wif")
 	serviceCreateCmd.Flags().Bool("umbrella", false, "Create an umbrella service (shared config parent)")

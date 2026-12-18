@@ -201,13 +201,28 @@ func applyServiceKeyTarget(ctx context.Context, env *Env, kapi KeyAPI, opts KeyC
 		return err
 	}
 	req.ServiceID = svc.ID
+	if svc.Kind == "mobile" && req.Capability == "backend" {
+		return clierror.ErrUsage("mobile services cannot use backend (wxs_) API keys - use --capability frontend (wxp_)")
+	}
 	if req.Capability == "" {
-		if svc.Kind != "backend" && svc.Kind != "frontend" {
-			return clierror.ErrUsage(fmt.Sprintf("cannot infer --capability from service kind %q - pass --capability backend|frontend", svc.Kind))
+		capVal, err := inferServiceKeyCapability(svc.Kind)
+		if err != nil {
+			return err
 		}
-		req.Capability = svc.Kind
+		req.Capability = capVal
 	}
 	return nil
+}
+
+func inferServiceKeyCapability(kind string) (string, error) {
+	switch kind {
+	case "backend":
+		return "backend", nil
+	case "frontend", "mobile":
+		return "frontend", nil
+	default:
+		return "", clierror.ErrUsage(fmt.Sprintf("cannot infer --capability from service kind %q - pass --capability backend|frontend", kind))
+	}
 }
 
 func applyEnvKeyTarget(opts KeyCreateOpts, req *api.CreateAPIKeyRequest) error {
@@ -408,7 +423,7 @@ func init() {
 	keyCreateCmd.Flags().String("scope", "", "Key scope: service, env, or project (required)")
 	keyCreateCmd.Flags().String("service", "", "Target service ID or name (required for --scope service)")
 	keyCreateCmd.Flags().String("env", "", "Target environment (required for --scope env; disambiguates --service)")
-	keyCreateCmd.Flags().String("capability", "", "Key capability: backend or frontend (inferred from --service when --scope service; defaults to backend otherwise)")
+	keyCreateCmd.Flags().String("capability", "", "Key capability: backend or frontend (inferred from --service when --scope service, including frontend for mobile; defaults to backend otherwise)")
 	keyCreateCmd.Flags().String("key-scope", "read", "Permission scope: read or write (default: read)")
 	keyCreateCmd.Flags().String("name", "", "Human-readable key name (server defaults to 'default')")
 

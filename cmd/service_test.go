@@ -433,10 +433,11 @@ func TestRunServiceDelete_JSONReturnsDeletedObject(t *testing.T) {
 	assert.True(t, got.Deleted)
 }
 
-func TestServiceCreateKindFlagHelpMentionsShared(t *testing.T) {
+func TestServiceCreateKindFlagHelpMentionsSharedAndMobile(t *testing.T) {
 	flag := serviceCreateCmd.Flags().Lookup("kind")
 	require.NotNil(t, flag)
 	assert.Contains(t, flag.Usage, "shared")
+	assert.Contains(t, flag.Usage, "mobile")
 }
 
 func TestRunServiceDelete_InteractiveJSONKeepsStdoutClean(t *testing.T) {
@@ -471,4 +472,72 @@ func TestRunServiceCreateAndDelete_UnknownFormatExits2BeforeAPI(t *testing.T) {
 	assertExit(t, RunServiceDelete(context.Background(), env, f, "payments", "", true), 2)
 	assert.Empty(t, f.getCalls)
 	assert.Empty(t, f.deletedIDs)
+}
+
+func TestRunServiceCreate_Mobile(t *testing.T) {
+	t.Run("table output", func(t *testing.T) {
+		f := &fakeServiceAPI{created: api.ServiceCreated{
+			ID: "svc-mob-1", Name: "ios-app", Kind: "mobile", Env: "prod",
+		}}
+		var out bytes.Buffer
+		env := testEnv(&out)
+
+		req := api.NewServiceRequest{Name: "ios-app", Env: "prod", Kind: "mobile"}
+		require.NoError(t, RunServiceCreate(context.Background(), env, f, req))
+
+		require.Len(t, f.createReqs, 1)
+		assert.Equal(t, "mobile", f.createReqs[0].Kind)
+		assert.Contains(t, out.String(), "Kind:      mobile")
+	})
+
+	t.Run("json output", func(t *testing.T) {
+		f := &fakeServiceAPI{created: api.ServiceCreated{
+			ID: "svc-mob-1", Name: "ios-app", Kind: "mobile", Env: "prod",
+		}}
+		var out bytes.Buffer
+		env := testEnv(&out)
+		env.Format = "json"
+
+		req := api.NewServiceRequest{Name: "ios-app", Env: "prod", Kind: "mobile"}
+		require.NoError(t, RunServiceCreate(context.Background(), env, f, req))
+		assert.Contains(t, out.String(), `"kind":"mobile"`)
+	})
+}
+
+func TestRunServiceListAndGet_Mobile(t *testing.T) {
+	svc := api.Service{
+		ID: "svc-mob-1", Name: "ios-app", Kind: "mobile", Env: "prod", Endpoint: "https://ios.westyx.dev",
+	}
+	f := &fakeServiceAPI{
+		services: []api.Service{svc},
+		get:      svc,
+	}
+
+	t.Run("list table and json", func(t *testing.T) {
+		var out bytes.Buffer
+		env := testEnv(&out)
+		env.Format = "table"
+		require.NoError(t, RunServiceList(context.Background(), env, f, ""))
+		assert.Contains(t, out.String(), "mobile")
+		assert.Contains(t, out.String(), "ios-app")
+
+		out.Reset()
+		env.Format = "json"
+		require.NoError(t, RunServiceList(context.Background(), env, f, ""))
+		assert.Contains(t, out.String(), `"kind":"mobile"`)
+	})
+
+	t.Run("get table and json", func(t *testing.T) {
+		var out bytes.Buffer
+		env := testEnv(&out)
+		env.Format = "table"
+		require.NoError(t, RunServiceGet(context.Background(), env, f, "ios-app", ""))
+		assert.Contains(t, out.String(), "mobile")
+		assert.Contains(t, out.String(), "ios-app")
+
+		out.Reset()
+		env.Format = "json"
+		require.NoError(t, RunServiceGet(context.Background(), env, f, "ios-app", ""))
+		assert.Contains(t, out.String(), `"kind":"mobile"`)
+	})
 }
