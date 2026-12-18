@@ -281,7 +281,7 @@ func devRunWarnNotSet(env *Env, resources []wxfile.Resource) {
 // means the script names none.
 type devRunTarget struct {
 	Name, Endpoint string
-	Kind           string    // "frontend", "backend", or "" when an older credential did not record it
+	Kind           string    // "frontend", "mobile", "backend", or "" when an older credential did not record it
 	Env            string    // the service's environment, "" when unknown
 	Unreached      []string  // set when the session does not reach Env: what it does reach
 	FromCredential bool      // Nexus did not answer; dev-credentials.json did

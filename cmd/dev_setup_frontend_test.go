@@ -263,3 +263,30 @@ func TestRunDevSetup_JSONFormatEmitsTheActions(t *testing.T) {
 	assert.NotContains(t, out, setupActionsHeader)
 	assert.Contains(t, out, `{"actions":[{"title":"Add the Westyx dev proxy to vite.config.ts","file":"vite.config.ts"`)
 }
+
+func TestDevSetupFrontend_MobileOnlyDoesNothing(t *testing.T) {
+	dir := frontendDir(t, map[string]string{"angular.json": angularJSON})
+	actions, err := devSetupFrontend(setupEnv(dir), []devcreds.Entry{{ServiceName: "ios", ServiceKind: "mobile"}})
+	require.NoError(t, err)
+	assert.Empty(t, actions)
+	assert.Equal(t, angularJSON, readFile(t, dir, "angular.json"))
+	_, statErr := os.Stat(filepath.Join(dir, angularProxyFile))
+	assert.True(t, os.IsNotExist(statErr), "proxy.conf.mjs must not be created for mobile services")
+}
+
+func TestRunDevSetup_MobileServiceRecordsKindWithoutDevServerProxy(t *testing.T) {
+	dir := frontendDir(t, map[string]string{"angular.json": angularJSON})
+	writeRunConfig(t, dir, "workspace {\n  tenant  = \"t\"\n}\n\nscript \"dev\" {\n  command = \"npm start\"\n  service = \"ios\"\n}\n")
+	credsDir := t.TempDir()
+	fake := &multiSetupAPI{services: map[string]api.Service{"ios": {ID: "s-mob", Name: "ios", Kind: "mobile", Endpoint: "https://ios.westyx.dev"}}}
+
+	require.NoError(t, RunDevSetup(context.Background(), setupEnv(dir), fake, DevSetupOptions{CredsDir: credsDir, OIDCToken: tok("jwt")}))
+
+	entries, err := devcreds.Load(credsDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "mobile", entries[0].ServiceKind)
+	assert.Equal(t, angularJSON, readFile(t, dir, "angular.json"))
+	_, statErr := os.Stat(filepath.Join(dir, angularProxyFile))
+	assert.True(t, os.IsNotExist(statErr), "proxy.conf.mjs must not be created for mobile services")
+}

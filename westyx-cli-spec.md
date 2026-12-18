@@ -163,7 +163,7 @@ defaults {
 ```hcl
 service "my-backend-api" {
   id   = "c3d4e5f6-a7b8-9012-cdef-123456789012"   # UUID; empty string for new services
-  type = "backend"                                  # backend | frontend | umbrella
+  type = "backend"                                  # backend | frontend | mobile | umbrella
 }
 ```
 
@@ -612,7 +612,7 @@ Reads a `.env` file, classifies each entry, and writes a `.wx` file for review.
   # Fill in to create a new service, or re-run with --service=<id|name>
   service "" {
     # id = ""   # assigned by server on creation - leave empty for new services
-    type = ""   # backend | frontend | umbrella
+    type = ""   # backend | frontend | mobile | umbrella
   }
   ```
 
@@ -1393,7 +1393,7 @@ workspace {
 ### Commands
 
 ```
-westyx service create --name=<name> --env=<env> [--kind=backend|frontend] [--description=<text>] [--umbrella] [--auth-mode=api_key|wif]
+westyx service create --name=<name> --env=<env> [--kind=backend|frontend|mobile|shared] [--description=<text>] [--umbrella] [--auth-mode=api_key|wif]
 westyx service delete <id|name> [--env=<env>] [--yes]
 ```
 
@@ -1412,7 +1412,7 @@ westyx service delete <id|name> [--env=<env>] [--yes]
 
 **Errors surfaced verbatim from the API, never re-derived client-side:**
 - `412 security_addon_required` / `412 trust_policies_required` - `--auth-mode=wif` without the project's Security add-on active, or without at least one trust policy
-- `400 frontend_cannot_use_wif` - `--kind=frontend --auth-mode=wif`
+- `400 frontend_cannot_use_wif` / `400 mobile_cannot_use_wif` - `--kind=frontend --auth-mode=wif` or `--kind=mobile --auth-mode=wif`
 - `400` - a `--description` over 500 characters, or an `--env` the project's tier does not allow
 - `403 insufficient_project_role` - the caller holds no create-capable role on the project (owner, admin, and member are accepted)
 - `403 quota_exceeded` - the project tier's per-env or umbrella service cap

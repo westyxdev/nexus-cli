@@ -52,6 +52,16 @@ func TestService(t *testing.T) {
 			api.Service{ID: "s-3", Name: "web", Kind: "frontend"},
 			wxfile.Service{Name: "web", ID: "s-3", Type: "frontend"},
 		},
+		{
+			"mobile service preserves Kind",
+			api.Service{ID: "s-4", Name: "ios", Kind: "mobile"},
+			wxfile.Service{Name: "ios", ID: "s-4", Type: "mobile"},
+		},
+		{
+			"mobile umbrella collapses Kind to umbrella",
+			api.Service{ID: "s-5", Name: "mobile-shared", Kind: "mobile", IsUmbrella: true},
+			wxfile.Service{Name: "mobile-shared", ID: "s-5", Type: "umbrella"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

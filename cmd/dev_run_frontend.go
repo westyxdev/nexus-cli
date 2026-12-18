@@ -45,8 +45,8 @@ func devRunSupervisor(runFn func(base, extra []string, command string) error) fu
 	return runFn
 }
 
-// devRunIsFrontend is the service's kind; a credential from an older CLI records none, and then a
-// recognised browser framework decides.
+// devRunIsFrontend is the service's kind ("mobile" returns false so the browser broker never starts);
+// a credential from an older CLI records none, and then a recognised browser framework decides.
 func devRunIsFrontend(env *Env, target devRunTarget) bool {
 	if target.Kind != "" {
 		return target.Kind == "frontend"

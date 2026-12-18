@@ -14,7 +14,7 @@ Single source of truth for domain terms. Implementation details live in the spec
 
 **Project** - belongs to a tenant. Contains services and their resources. Resolved by UUID or name.
 
-**Service** - a deployable unit within a project (backend, frontend, umbrella). Identified by UUID. The umbrella type groups shared resources that span multiple services.
+**Service** - a deployable unit within a project (backend, frontend, mobile, umbrella). Identified by UUID. The umbrella type groups shared resources that span multiple services.
 
 **Resource** - a secret, config, or feature flag owned by a service.
 

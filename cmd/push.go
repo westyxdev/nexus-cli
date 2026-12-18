@@ -97,8 +97,8 @@ func RunPush(ctx context.Context, env *Env, opts PushOptions) error {
 		return fmt.Errorf("parse %q: %w", opts.WxPath, err)
 	}
 
-	if violations := validateServices(wx.Services); len(violations) > 0 {
-		return clierror.ErrUsage(strings.Join(violations, "\n"))
+	if err := validatePushServicesAndSecrets(wx); err != nil {
+		return err
 	}
 	if err := validateSharedPushResources(wx.Services, wx.Resources); err != nil {
 		return err

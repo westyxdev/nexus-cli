@@ -117,6 +117,7 @@ service "svc" {
 	require.ErrorAs(t, err, &ce)
 	assert.Equal(t, 2, ce.Code)
 	assert.Contains(t, ce.Msg, "type")
+	assert.Contains(t, ce.Msg, "mobile")
 }
 
 func TestRunDevPush_AllViolationsReported(t *testing.T) {
@@ -743,4 +744,86 @@ func TestRunDevPush_TenantAccessDenied403_SurfacesRealError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not a member of the configured tenant")
 	assert.NotContains(t, err.Error(), "no personal environment")
+}
+
+func TestRunDevPush_MobileServiceCreatedWithMobileKind(t *testing.T) {
+	h, _, client := newPushHarness(t)
+	wx := `workspace {
+  tenant  = "t-uuid"
+  project = "p-uuid"
+}
+
+service "ios-app" {
+  id   = ""
+  type = "mobile"
+}
+
+config "API_BASE_URL" {
+  service = "ios-app"
+  value   = "https://api.westyx.dev"
+}
+
+flag "NEW_ONBOARDING" {
+  service = "ios-app"
+  value   = true
+}
+`
+	path := h.writeWx(t, wx)
+	var buf bytes.Buffer
+	env := h.envWithBuf(t, client, &buf)
+
+	require.NoError(t, cmd.RunDevPush(context.Background(), env, path, false, false))
+	assert.Equal(t, 1, h.svcCreated)
+	assert.Equal(t, "mobile", h.lastServiceReq.Kind)
+	assert.False(t, h.lastServiceReq.IsUmbrella)
+	assert.Equal(t, 1, h.configCreated)
+	assert.Equal(t, 1, h.flagUpserted)
+
+	data, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	assert.Contains(t, string(data), `id   = "srv-uuid-123"`)
+	assert.Contains(t, string(data), `type = "mobile"`)
+}
+
+func TestRunDevPush_MobileServiceRejectsSecrets(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+	}{
+		{name: "with value", value: "s3cr3t"},
+		{name: "empty value", value: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, client := newPushHarness(t)
+			wx := `workspace {
+  tenant  = "t-uuid"
+  project = "p-uuid"
+}
+
+service "ios-app" {
+  id   = ""
+  type = "mobile"
+}
+
+secret "CLIENT_SECRET" {
+  service = "ios-app"
+  value   = "` + tc.value + `"
+}
+`
+			path := h.writeWx(t, wx)
+			var buf bytes.Buffer
+			env := h.envWithBuf(t, client, &buf)
+
+			err := cmd.RunDevPush(context.Background(), env, path, false, false)
+			require.Error(t, err)
+			var ce *clierror.CLIError
+			require.ErrorAs(t, err, &ce)
+			assert.Equal(t, 2, ce.Code)
+			assert.Contains(t, ce.Msg, "mobile")
+			assert.Contains(t, ce.Msg, "secret")
+			assert.Equal(t, 0, h.svcCreated)
+			assert.Equal(t, 0, h.secretCreated)
+		})
+	}
 }
