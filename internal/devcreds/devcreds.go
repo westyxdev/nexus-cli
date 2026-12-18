@@ -33,6 +33,7 @@ type Entry struct {
 	Environments []string  `json:"environments"`
 	ServiceKind  string    `json:"service_kind,omitempty"`
 	ServiceEnv   string    `json:"service_env,omitempty"`
+	Profile      string    `json:"profile,omitempty"`
 }
 
 // Reaches reports whether the session covers env. An unknown environment or a credential without
@@ -124,7 +125,17 @@ func Save(dir string, entries []Entry) error {
 	return nil
 }
 
+// EffectiveProfile normalizes an empty profile name to "default".
+func EffectiveProfile(profile string) string {
+	if strings.TrimSpace(profile) == "" {
+		return "default"
+	}
+	return profile
+}
+
 // Upsert replaces the entry matching (service_id, endpoint), or appends.
+// Uniqueness stays keyed on (service_id, endpoint) because Nexus SDKs locate
+// entries solely by endpoint; Entry.Profile tracks which profile issued it.
 func Upsert(entries []Entry, e Entry) []Entry {
 	for i, existing := range entries {
 		if existing.ServiceID == e.ServiceID && existing.Endpoint == e.Endpoint {
@@ -135,6 +146,30 @@ func Upsert(entries []Entry, e Entry) []Entry {
 	return append(entries, e)
 }
 
+// FilterByProfile returns entries belonging to profile (empty normalizes to "default").
+func FilterByProfile(entries []Entry, profile string) []Entry {
+	target := EffectiveProfile(profile)
+	out := entries[:0:0]
+	for _, e := range entries {
+		if EffectiveProfile(e.Profile) == target {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// RemoveByProfile returns entries not belonging to profile (empty normalizes to "default").
+func RemoveByProfile(entries []Entry, profile string) []Entry {
+	target := EffectiveProfile(profile)
+	out := entries[:0:0]
+	for _, e := range entries {
+		if EffectiveProfile(e.Profile) != target {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // RemoveByService removes entries whose service_id or service_name matches idOrName.
 func RemoveByService(entries []Entry, idOrName string) []Entry {
 	out := entries[:0:0]
@@ -142,6 +177,19 @@ func RemoveByService(entries []Entry, idOrName string) []Entry {
 		if e.ServiceID != idOrName && e.ServiceName != idOrName {
 			out = append(out, e)
 		}
+	}
+	return out
+}
+
+// RemoveByServiceInProfile removes entries matching idOrName within profile.
+func RemoveByServiceInProfile(entries []Entry, idOrName, profile string) []Entry {
+	target := EffectiveProfile(profile)
+	out := entries[:0:0]
+	for _, e := range entries {
+		if (e.ServiceID == idOrName || e.ServiceName == idOrName) && EffectiveProfile(e.Profile) == target {
+			continue
+		}
+		out = append(out, e)
 	}
 	return out
 }

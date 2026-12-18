@@ -195,3 +195,75 @@ func TestRunLogout_FailedRevocationStillCleansUpAndSaysSo(t *testing.T) {
 		t.Errorf("the failure must be reported; got %q", out.String())
 	}
 }
+
+func TestRunLogoutProfile_PreservesOtherProfilesAndDevCreds(t *testing.T) {
+	dir := logoutConfigDir(t)
+	defStore, _ := config.OpenAtProfile(dir, "default")
+	_ = defStore.Save(&config.Config{
+		Auth:    config.AuthConfig{AccessToken: "def-acc", RefreshToken: "def-ref", UserEmail: "def@example.com"},
+		Context: config.ContextConfig{Tenant: config.NamedRef{ID: "t-def", Name: "Default"}},
+	})
+	workStore, _ := config.OpenAtProfile(dir, "work")
+	_ = workStore.Save(&config.Config{
+		Auth:    config.AuthConfig{AccessToken: "work-acc", RefreshToken: "work-ref", UserEmail: "work@example.com"},
+		Context: config.ContextConfig{Tenant: config.NamedRef{ID: "t-work", Name: "Work"}},
+	})
+	if err := devcreds.Save(dir, []devcreds.Entry{
+		{ServiceID: "s1", ServiceName: "api", Endpoint: "https://a.westyx.dev", Token: "t-def", Profile: "default"},
+		{ServiceID: "s2", ServiceName: "api", Endpoint: "https://b.westyx.dev", Token: "t-work", Profile: "work"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var revoked string
+	revoke := func(_ context.Context, tok string) error { revoked = tok; return nil }
+	if err := cmd.RunLogoutProfile(context.Background(), dir, "work", &bytes.Buffer{}, true, revoke); err != nil {
+		t.Fatalf("RunLogoutProfile: %v", err)
+	}
+	if revoked != "work-ref" {
+		t.Errorf("revoked = %q, want work-ref", revoked)
+	}
+
+	gotDef, _ := defStore.Load()
+	if gotDef.Auth.AccessToken != "def-acc" || gotDef.Context.Tenant.ID != "t-def" {
+		t.Errorf("default profile was modified: %+v", gotDef)
+	}
+	gotWork, _ := workStore.Load()
+	if gotWork.Auth.AccessToken != "" || gotWork.Context.Tenant.ID != "" {
+		t.Errorf("work profile was not cleared: %+v", gotWork)
+	}
+
+	remaining, err := devcreds.Load(dir)
+	if err != nil {
+		t.Fatalf("devcreds.Load: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].Profile != "default" {
+		t.Errorf("expected only default devcreds remaining, got %+v", remaining)
+	}
+}
+
+func TestRunLogoutProfile_NonexistentAndCorruptDevCreds(t *testing.T) {
+	dir := logoutConfigDir(t)
+	defStore, _ := config.OpenAtProfile(dir, "default")
+	_ = defStore.Save(&config.Config{Auth: config.AuthConfig{AccessToken: "def-acc"}})
+
+	// Nonexistent profile must not create an empty entry in config.json.
+	if err := cmd.RunLogoutProfile(context.Background(), dir, "typo", &bytes.Buffer{}, true, nil); err != nil {
+		t.Fatalf("RunLogoutProfile(typo): %v", err)
+	}
+	hasTypo, err := defStore.HasProfile("typo")
+	if err != nil || hasTypo {
+		t.Fatalf("expected typo profile not to be created (hasTypo=%v, err=%v)", hasTypo, err)
+	}
+
+	// Corrupt dev-credentials.json must still be removed on logout.
+	if err := os.WriteFile(devcreds.Path(dir), []byte("{corrupt-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.RunLogoutProfile(context.Background(), dir, "default", &bytes.Buffer{}, true, nil); err != nil {
+		t.Fatalf("RunLogoutProfile with corrupt dev-credentials.json: %v", err)
+	}
+	if _, err := os.Stat(devcreds.Path(dir)); !os.IsNotExist(err) {
+		t.Errorf("corrupt dev-credentials.json survived logout: %v", err)
+	}
+}

@@ -24,7 +24,13 @@ func devRunBroker(env *Env, target devRunTarget) (*devbroker.Broker, error) {
 	if file := devRunProxyMissing(env.CWD); file != "" {
 		fmt.Fprintf(env.Err, "⚠ %s has no /__westyx proxy - the browser SDK cannot reach its session; run 'westyx dev setup'\n", file)
 	}
-	broker, err := devbroker.Start(target.Name, target.Endpoint, func() ([]devcreds.Entry, error) { return devcreds.Load(env.CredsDir) }, time.Now)
+	broker, err := devbroker.Start(target.Name, target.Endpoint, func() ([]devcreds.Entry, error) {
+		entries, err := devcreds.Load(env.CredsDir)
+		if err != nil {
+			return nil, err
+		}
+		return devcreds.FilterByProfile(entries, env.Profile), nil
+	}, time.Now)
 	if err != nil {
 		return nil, fmt.Errorf("start the dev session broker: %w", err)
 	}

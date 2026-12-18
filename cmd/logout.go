@@ -23,11 +23,23 @@ var logoutCmd = &cobra.Command{
 	Short: "Clear stored credentials",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		quiet, _ := cmd.Flags().GetBool("quiet")
-		store, err := config.Open()
+		explicitProfile, err := resolveProfile(cmd)
 		if err != nil {
 			return err
 		}
-		configDir := store.Path()[:len(store.Path())-len("/config.json")]
+		store, err := config.OpenProfile(explicitProfile)
+		if err != nil {
+			return err
+		}
+		profileName, err := store.ProfileName()
+		if err != nil {
+			return err
+		}
+		store, err = config.OpenProfile(profileName)
+		if err != nil {
+			return err
+		}
+		configDir := store.Dir()
 		ep, err := endpoint.Resolve(resolveEndpointOverride(cmd, store))
 		if err != nil {
 			return err
@@ -36,7 +48,7 @@ var logoutCmd = &cobra.Command{
 		revoke := func(ctx context.Context, refreshToken string) error {
 			return auth.Revoke(ctx, hc, ep, refreshToken)
 		}
-		return RunLogout(cmd.Context(), configDir, os.Stdout, quiet, revoke)
+		return RunLogoutProfile(cmd.Context(), configDir, profileName, os.Stdout, quiet, revoke)
 	},
 }
 
@@ -44,40 +56,54 @@ func init() {
 	rootCmd.AddCommand(logoutCmd)
 }
 
-// RunLogout is the testable entry point for westyx logout.
-// RunLogout ends the session and leaves nothing of the account behind, since
-// switching accounts is logout then login: the offline token is revoked at
-// Keycloak, and the login, the active tenant/project/environment and the
-// Developer WIF sessions - live bearer credentials of this user - are removed.
-// A failed revocation still clears everything locally, and says so.
+// RunLogout is the testable entry point for westyx logout on the active profile.
 func RunLogout(ctx context.Context, configDir string, out io.Writer, quiet bool, revoke func(context.Context, string) error) error {
+	return RunLogoutProfile(ctx, configDir, "", out, quiet, revoke)
+}
+
+// RunLogoutProfile ends the session for the target profile (or active profile
+// when profile is empty), clearing its auth, context, and Developer WIF sessions
+// while preserving other profiles.
+func RunLogoutProfile(ctx context.Context, configDir, profile string, out io.Writer, quiet bool, revoke func(context.Context, string) error) error {
 	if os.Getenv("WESTYX_TOKEN") != "" {
 		return clierror.ErrUsage("WESTYX_TOKEN is set - 'westyx logout' is disabled. Unset WESTYX_TOKEN to manage credentials interactively.")
 	}
 
-	store, err := config.OpenAt(configDir)
+	store, err := config.OpenAtProfile(configDir, profile)
 	if err != nil {
 		return err
 	}
-	cfg, err := store.Load()
+	targetProfile, err := store.ProfileName()
+	if err != nil {
+		return err
+	}
+	store, err = config.OpenAtProfile(configDir, targetProfile)
+	if err != nil {
+		return err
+	}
+	hasProfile, err := store.HasProfile(targetProfile)
 	if err != nil {
 		return err
 	}
 
 	var revokeErr error
-	if cfg.Auth.RefreshToken != "" && revoke != nil {
-		revokeErr = revoke(ctx, cfg.Auth.RefreshToken)
+	if hasProfile {
+		cfg, err := store.Load()
+		if err != nil {
+			return err
+		}
+		if cfg.Auth.RefreshToken != "" && revoke != nil {
+			revokeErr = revoke(ctx, cfg.Auth.RefreshToken)
+		}
+		cfg.Auth = config.AuthConfig{}
+		cfg.Context = config.ContextConfig{}
+		if err := store.Save(cfg); err != nil {
+			return err
+		}
 	}
 
-	cfg.Auth = config.AuthConfig{}
-	cfg.Context = config.ContextConfig{}
-	if err := store.Save(cfg); err != nil {
+	if err := clearProfileDevCreds(configDir, targetProfile); err != nil {
 		return err
-	}
-	for _, p := range []string{devcreds.Path(configDir), devcreds.LegacyPath(configDir)} {
-		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove Developer WIF credentials: %w", err)
-		}
 	}
 
 	if revokeErr != nil {
@@ -85,6 +111,33 @@ func RunLogout(ctx context.Context, configDir string, out io.Writer, quiet bool,
 	}
 	if !quiet {
 		fmt.Fprintln(out, "✓ Logged out: login, active context and Developer WIF credentials removed.")
+	}
+	return nil
+}
+
+func clearProfileDevCreds(configDir, profile string) error {
+	entries, err := devcreds.Load(configDir)
+	if err != nil {
+		// Fall back to removing the file on corrupt/legacy format so live tokens never linger on disk.
+		for _, p := range []string{devcreds.Path(configDir), devcreds.LegacyPath(configDir)} {
+			if rmErr := os.Remove(p); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+				return fmt.Errorf("remove Developer WIF credentials: %w", rmErr)
+			}
+		}
+		return nil
+	}
+
+	if entries != nil {
+		remaining := devcreds.RemoveByProfile(entries, profile)
+		if len(remaining) > 0 {
+			return devcreds.Save(configDir, remaining)
+		}
+		if err := os.Remove(devcreds.Path(configDir)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("remove Developer WIF credentials: %w", err)
+		}
+	}
+	if err := os.Remove(devcreds.LegacyPath(configDir)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove Developer WIF credentials: %w", err)
 	}
 	return nil
 }

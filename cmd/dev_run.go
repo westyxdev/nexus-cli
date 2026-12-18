@@ -332,6 +332,10 @@ func devRunServiceEndpoint(ctx context.Context, env *Env, runAPI DevRunAPI, scri
 	if err != nil {
 		return devRunTarget{}, err
 	}
+	if gotProf, wantProf := devcreds.EffectiveProfile(entry.Profile), devcreds.EffectiveProfile(env.Profile); gotProf != wantProf {
+		return devRunTarget{}, fmt.Errorf("Developer WIF credential for %q belongs to profile %q (active profile is %q) - run 'westyx dev setup --service=%s'",
+			target.Name, gotProf, wantProf, target.Name)
+	}
 	target.ExpiresAt = entry.ExpiresAt
 	if !entry.Reaches(target.Env) {
 		target.Unreached = entry.Environments

@@ -138,3 +138,33 @@ func TestRunDevTeardown_All_YesFlag_RemovesWithoutPrompt(t *testing.T) {
 	entries, _ := devcreds.Load(dir)
 	assert.Empty(t, entries)
 }
+
+func TestRunDevTeardown_ScopedToActiveProfile(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, devcreds.Save(dir, []devcreds.Entry{
+		{ServiceID: "s1", ServiceName: "api", Endpoint: "https://a.westyx.dev", Token: "t1", Profile: "default"},
+		{ServiceID: "s2", ServiceName: "api", Endpoint: "https://b.westyx.dev", Token: "t2", Profile: "work"},
+	}))
+
+	var out bytes.Buffer
+	env := testEnv(&out)
+	env.Profile = "work"
+	require.NoError(t, RunDevTeardown(context.Background(), env, dir, "api", false, false, nil))
+
+	entries, err := devcreds.Load(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "default", entries[0].Profile)
+
+	// --all in default removes default while leaving anything else (seed work again).
+	require.NoError(t, devcreds.Save(dir, []devcreds.Entry{
+		{ServiceID: "s1", ServiceName: "api", Endpoint: "https://a.westyx.dev", Token: "t1", Profile: "default"},
+		{ServiceID: "s2", ServiceName: "api", Endpoint: "https://b.westyx.dev", Token: "t2", Profile: "work"},
+	}))
+	env.Profile = "default"
+	require.NoError(t, RunDevTeardown(context.Background(), env, dir, "", true, true, nil))
+	entries, err = devcreds.Load(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "work", entries[0].Profile)
+}

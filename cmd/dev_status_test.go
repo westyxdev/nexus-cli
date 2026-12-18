@@ -34,3 +34,20 @@ func TestRunDevStatus_WithEntries_PrintsTable(t *testing.T) {
 	assert.Contains(t, out.String(), "EXPIRES")
 	assert.Contains(t, out.String(), "STATUS")
 }
+
+func TestRunDevStatusWithOptions_ShowAllIncludesProfileColumn(t *testing.T) {
+	entries := []devcreds.Entry{
+		{
+			ServiceName: "my-api",
+			Endpoint:    "https://a.westyx.dev",
+			Token:       "tok",
+			ExpiresAt:   time.Now().Add(2 * time.Hour),
+			Profile:     "work",
+		},
+	}
+	var out bytes.Buffer
+	err := RunDevStatusWithOptions(entries, &out, "table", true)
+	assert.NoError(t, err)
+	assert.Contains(t, out.String(), "PROFILE")
+	assert.Contains(t, out.String(), "work")
+}

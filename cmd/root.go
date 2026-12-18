@@ -102,6 +102,7 @@ func init() {
 func registerPersistentFlags() {
 	rootCmd.PersistentFlags().String("tenant", "", "Override active tenant for this command")
 	rootCmd.PersistentFlags().String("project", "", "Override active project for this command")
+	rootCmd.PersistentFlags().String("profile", "", "Override active profile for this command")
 	rootCmd.PersistentFlags().StringP("format", "f", "table", "Output format: table, json, plain")
 	rootCmd.PersistentFlags().BoolP("quiet", "q", false, "Suppress non-essential output")
 	rootCmd.PersistentFlags().String("endpoint", "", "Override API endpoint")
@@ -148,7 +149,8 @@ func registerBackgroundFetch(cmd *cobra.Command) {
 		return
 	}
 	if !opts.HasUpdateURL {
-		store, _ := config.Open()
+		profile, _ := resolveProfile(cmd)
+		store, _ := config.OpenProfile(profile)
 		opts.Endpoint = resolveEndpointOverride(cmd, store)
 		if !updatecheck.ShouldFetch(opts) {
 			return

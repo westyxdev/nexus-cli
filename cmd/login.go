@@ -31,7 +31,15 @@ var loginCmd = &cobra.Command{
 		force, _ := cmd.Flags().GetBool("force")
 		noBrowser, _ := cmd.Flags().GetBool("no-browser")
 
-		store, err := config.Open()
+		explicitProfile, err := resolveProfile(cmd)
+		if err != nil {
+			return err
+		}
+		store, err := config.OpenProfile(explicitProfile)
+		if err != nil {
+			return err
+		}
+		targetProfile, err := store.ProfileName()
 		if err != nil {
 			return err
 		}
@@ -58,7 +66,7 @@ var loginCmd = &cobra.Command{
 			}
 		}
 
-		configDir := store.Path()[:len(store.Path())-len("/config.json")]
+		configDir := store.Dir()
 		return RunLoginWithOptions(cmd.Context(), LoginOptions{
 			Endpoint:        ep,
 			DoAuth:          doAuth,
@@ -67,6 +75,8 @@ var loginCmd = &cobra.Command{
 			ErrOut:          os.Stderr,
 			Force:           force,
 			PersistEndpoint: persistEndpoint,
+			Profile:         targetProfile,
+			ExplicitProfile: explicitProfile != "",
 		})
 	},
 }
@@ -85,6 +95,8 @@ type LoginOptions struct {
 	ErrOut          io.Writer
 	Force           bool
 	PersistEndpoint string
+	Profile         string
+	ExplicitProfile bool
 }
 
 // RunLogin is the testable entry point for the login command.
@@ -110,7 +122,20 @@ func RunLogin(
 // RunLoginWithOptions executes the login flow and optionally persists an
 // explicit --endpoint override into config.json.
 func RunLoginWithOptions(ctx context.Context, opts LoginOptions) error {
-	store, err := config.OpenAt(opts.ConfigDir)
+	store, err := config.OpenAtProfile(opts.ConfigDir, opts.Profile)
+	if err != nil {
+		return err
+	}
+
+	activeBefore, err := store.ActiveProfile()
+	if err != nil {
+		return err
+	}
+	targetProfile, err := store.ProfileName()
+	if err != nil {
+		return err
+	}
+	store, err = config.OpenAtProfile(opts.ConfigDir, targetProfile)
 	if err != nil {
 		return err
 	}
@@ -169,6 +194,9 @@ func RunLoginWithOptions(ctx context.Context, opts LoginOptions) error {
 	}
 
 	loginPrintResult(opts.Out, opts.ErrOut, tokens.UserEmail, activeTenant, activeProject)
+	if opts.ExplicitProfile && activeBefore != "" && activeBefore != targetProfile {
+		fmt.Fprintf(opts.Out, "  Profile: %s (active profile remains %q - Run 'westyx profile use %s' to make it default)\n", targetProfile, activeBefore, targetProfile)
+	}
 	return nil
 }
 
