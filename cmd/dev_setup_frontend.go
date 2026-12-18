@@ -72,6 +72,7 @@ func devSetupFrontend(env *Env, issued []devcreds.Entry) ([]setupAction, error) 
 	}
 }
 
+// Only browser frontend services use the /__westyx dev-server proxy (mobile services do not).
 func anyFrontend(issued []devcreds.Entry) bool {
 	for _, e := range issued {
 		if e.ServiceKind == "frontend" {

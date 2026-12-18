@@ -281,6 +281,7 @@ func TestTokenExchange_MapsServerErrors(t *testing.T) {
 		{http.StatusForbidden, "developer_wif_role_insufficient", "Developer WIF role list"},
 		{http.StatusForbidden, "developer_wif_not_authorized", "not a member of this service's project"},
 		{http.StatusBadRequest, "frontend_cannot_use_wif", "frontend services cannot use Developer WIF"},
+		{http.StatusBadRequest, "mobile_cannot_use_wif", "mobile services cannot use"},
 		{http.StatusBadRequest, "service_endpoint_required", "wrong host"},
 		{http.StatusUnauthorized, "wif_token_exchange_failed", "login"},
 		{http.StatusNotFound, "not found", "no service answers"},
@@ -558,6 +559,7 @@ func TestStatusTransport_403MapsKnownReason(t *testing.T) {
 		{"tier_excludes_flag_writes", "tier"},
 		{"addon_required", "addon"},
 		{"tenant_access_denied", "tenant"},
+		{"sse_not_supported_for_mobile_service", "mobile"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.code, func(t *testing.T) {
@@ -586,6 +588,69 @@ func TestStatusTransport_403UnknownReasonFallsBackToRaw(t *testing.T) {
 	assertErrAuth(t, err)
 	if !strings.Contains(err.Error(), "some_new_code") {
 		t.Errorf("unknown 403 reason should surface raw code, got: %v", err)
+	}
+}
+
+func TestStatusError_MapsMobileBadRequestReasons(t *testing.T) {
+	cases := []struct {
+		name     string
+		errCode  string
+		call     func(*api.Client) error
+		wantMsgs []string
+	}{
+		{
+			name:    "mobile_cannot_use_secrets",
+			errCode: "mobile_cannot_use_secrets",
+			call: func(c *api.Client) error {
+				return c.CreateSecret(context.Background(), "svc-1", "API_SECRET", "val")
+			},
+			wantMsgs: []string{"POST /v1/admin/services/svc-1/secrets:", "mobile_cannot_use_secrets", "cannot store secrets"},
+		},
+		{
+			name:    "mobile_cannot_use_wif",
+			errCode: "mobile_cannot_use_wif",
+			call: func(c *api.Client) error {
+				_, err := c.CreateService(context.Background(), api.NewServiceRequest{Name: "ios", Kind: "mobile", AuthMode: "wif"})
+				return err
+			},
+			wantMsgs: []string{"POST /v1/admin/services:", "mobile_cannot_use_wif", "WIF"},
+		},
+		{
+			name:    "mobile_cannot_use_sk_key",
+			errCode: "mobile_cannot_use_sk_key",
+			call: func(c *api.Client) error {
+				_, err := c.CreateAPIKey(context.Background(), "proj-1", api.CreateAPIKeyRequest{Scope: "service", ServiceID: "svc-1", Capability: "backend"})
+				return err
+			},
+			wantMsgs: []string{"POST /v1/admin/projects/proj-1/keys:", "mobile_cannot_use_sk_key", "wxp_"},
+		},
+		{
+			name:    "unknown 400 keeps canonical statusError",
+			errCode: "invalid_description",
+			call: func(c *api.Client) error {
+				_, err := c.CreateService(context.Background(), api.NewServiceRequest{Name: "ios", Kind: "mobile"})
+				return err
+			},
+			wantMsgs: []string{"server returned 400", "invalid_description"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := stubNexus(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{"error": tc.errCode}) //nolint:errcheck
+			})
+			err := tc.call(client)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			for _, want := range tc.wantMsgs {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err.Error(), want)
+				}
+			}
+		})
 	}
 }
 

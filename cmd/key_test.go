@@ -131,6 +131,7 @@ func TestRunKeyCreate(t *testing.T) {
 	services := []api.Service{
 		{ID: "svc-be", Name: "payments", Kind: "backend", Env: "prod"},
 		{ID: "svc-fe", Name: "webapp", Kind: "frontend", Env: "prod"},
+		{ID: "svc-mob", Name: "ios-app", Kind: "mobile", Env: "prod"},
 		{ID: "svc-sh", Name: "cross", Kind: "shared", Env: "prod", IsUmbrella: true},
 	}
 
@@ -196,6 +197,30 @@ func TestRunKeyCreate(t *testing.T) {
 			wantKeyScope:   "read",
 			wantServiceID:  "svc-fe",
 			wantRawPrinted: true,
+		},
+		{
+			name:           "service scope infers frontend capability for mobile service",
+			format:         "table",
+			opts:           KeyCreateOpts{Scope: "service", Service: "ios-app", Env: "prod", Name: "ios-key"},
+			wantCap:        "frontend",
+			wantKeyScope:   "read",
+			wantServiceID:  "svc-mob",
+			wantRawPrinted: true,
+		},
+		{
+			name:           "service scope allows explicit frontend capability for mobile service",
+			format:         "table",
+			opts:           KeyCreateOpts{Scope: "service", Service: "ios-app", Env: "prod", Capability: "frontend", Name: "ios-explicit"},
+			wantCap:        "frontend",
+			wantKeyScope:   "read",
+			wantServiceID:  "svc-mob",
+			wantRawPrinted: true,
+		},
+		{
+			name:     "service scope rejects explicit backend capability for mobile service",
+			format:   "table",
+			opts:     KeyCreateOpts{Scope: "service", Service: "ios-app", Env: "prod", Capability: "backend", Name: "ios-bad"},
+			wantExit: 2,
 		},
 		{
 			name:           "service scope respects explicit capability and write key-scope with plain output",

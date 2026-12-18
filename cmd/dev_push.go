@@ -77,8 +77,8 @@ func RunDevPush(ctx context.Context, env *Env, wxPath string, overwrite, ask boo
 		return fmt.Errorf("parse %q: %w", wxPath, err)
 	}
 
-	if violations := validateServices(wx.Services); len(violations) > 0 {
-		return clierror.ErrUsage(strings.Join(violations, "\n"))
+	if err := validatePushServicesAndSecrets(wx); err != nil {
+		return err
 	}
 
 	projectID, err := devPushResolveProject(env, wx)
@@ -433,17 +433,20 @@ func serviceIDByName(services []wxfile.Service, name string) string {
 
 func serviceKind(typ string) string {
 	switch typ {
-	case "frontend":
-		return "frontend"
+	case serviceKindFrontend:
+		return serviceKindFrontend
+	case serviceKindMobile:
+		return serviceKindMobile
 	default:
-		return "backend"
+		return serviceKindBackend
 	}
 }
 
 var validServiceTypes = map[string]bool{
-	"backend":  true,
-	"frontend": true,
-	"umbrella": true,
+	serviceKindBackend:  true,
+	serviceKindFrontend: true,
+	serviceKindMobile:   true,
+	"umbrella":          true,
 }
 
 func validateServices(services []wxfile.Service) []string {
@@ -457,8 +460,39 @@ func validateServices(services []wxfile.Service) []string {
 			violations = append(violations, fmt.Sprintf("%s: label must not be empty", ref))
 		}
 		if !validServiceTypes[svc.Type] {
-			violations = append(violations, fmt.Sprintf("%s: invalid type %q (must be backend, frontend, or umbrella)", ref, svc.Type))
+			violations = append(violations, fmt.Sprintf("%s: invalid type %q (must be backend, frontend, mobile, or umbrella)", ref, svc.Type))
 		}
 	}
 	return violations
+}
+
+func validateMobileSecrets(services []wxfile.Service, resources []wxfile.Resource) []string {
+	mobileServices := make(map[string]bool)
+	for _, svc := range services {
+		if svc.Type == serviceKindMobile && svc.Name != "" {
+			mobileServices[svc.Name] = true
+		}
+	}
+	if len(mobileServices) == 0 {
+		return nil
+	}
+	var violations []string
+	for _, res := range resources {
+		if res.Kind == wxfile.Secret && mobileServices[res.Service] {
+			violations = append(violations, fmt.Sprintf(
+				"secret %q: mobile service %q cannot store secrets - move to a backend service",
+				res.Key, res.Service,
+			))
+		}
+	}
+	return violations
+}
+
+func validatePushServicesAndSecrets(wx wxfile.File) error {
+	violations := validateServices(wx.Services)
+	violations = append(violations, validateMobileSecrets(wx.Services, wx.Resources)...)
+	if len(violations) > 0 {
+		return clierror.ErrUsage(strings.Join(violations, "\n"))
+	}
+	return nil
 }

@@ -103,6 +103,41 @@ func TestRunDevRun_BackendKeepsExec(t *testing.T) {
 	assert.NotContains(t, got.stderr, "browser")
 }
 
+func TestRunDevRun_MobileKeepsExecAndSkipsBroker(t *testing.T) {
+	got, err := runFrontend(t, "mobile", "", map[string]string{"package.json": `{"scripts":{"dev":"vite"}}`, "vite.config.ts": "export default {}\n"})
+	require.NoError(t, err)
+	assert.True(t, got.execCalled)
+	assert.False(t, got.runCalled)
+	assert.Empty(t, envValue(got.extra, devBrokerEnv))
+	assert.Equal(t, "https://neon-ocean.westyx.dev", envValue(got.extra, serviceEndpointEnv))
+	assert.NotContains(t, got.stderr, "browser")
+	assert.NotContains(t, got.stderr, "has no /__westyx proxy")
+}
+
+func TestRunDevRun_MobileKindFromCredentialSkipsBroker(t *testing.T) {
+	dir := t.TempDir()
+	writeRunConfig(t, dir, serviceConfig)
+	writeRunWx(t, dir, ".wx", minimalWx)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "vite.config.ts"), []byte("export default {}\n"), 0o644))
+	env := devRunEnv(t, dir)
+	env.ProjectID = "p-1"
+	withCredential(t, env, devcreds.Entry{ServiceID: "s-1", ServiceName: "website", ProjectID: "p-1",
+		Endpoint: "https://neon-ocean.westyx.dev", Token: "t", ExpiresAt: time.Now().Add(time.Hour), ServiceKind: "mobile"})
+	execCalled := false
+	err := RunDevRun(context.Background(), env, &fakeRunAPI{serviceErr: errors.New("connection refused")}, "", "",
+		func(_, extra []string, _ string) error {
+			execCalled = true
+			assert.Empty(t, envValue(extra, devBrokerEnv))
+			return nil
+		},
+		func(_, _ []string, _ string) error {
+			t.Error("browser session broker must not start for mobile services")
+			return nil
+		})
+	require.NoError(t, err)
+	assert.True(t, execCalled)
+}
+
 func TestRunDevRun_FrontendKindFromTheCredential(t *testing.T) {
 	dir := t.TempDir()
 	writeRunConfig(t, dir, serviceConfig)

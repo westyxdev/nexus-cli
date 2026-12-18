@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -97,18 +98,20 @@ func newSharedPushServer(t *testing.T, envs []api.ProjectEnvironment, existingSe
 			}
 			var body api.NewServiceRequest
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-			writes = append(writes, "POST service:"+body.Name+"@"+body.Env)
+			writes = append(writes, fmt.Sprintf("POST service:%s@%s kind=%s umbrella=%t", body.Name, body.Env, body.Kind, body.IsUmbrella))
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(api.ServiceCreated{ID: "svc-created-1", Name: body.Name, Env: body.Env})
+			_ = json.NewEncoder(w).Encode(api.ServiceCreated{ID: "svc-created-1", Name: body.Name, Kind: body.Kind, Env: body.Env, IsUmbrella: body.IsUmbrella})
 		},
-		"GET /v1/admin/services/svc-1/secrets":             getResources,
-		"GET /v1/admin/services/svc-1/configs":             getResources,
-		"GET /v1/admin/services/svc-1/flags":               getResources,
-		"POST /v1/admin/services/svc-1/secrets":            recordWrite("POST secret", http.StatusCreated, true),
-		"POST /v1/admin/services/svc-1/configs":            recordWrite("POST config", http.StatusCreated, true),
-		"PATCH /v1/admin/services/svc-1/configs/APP_PORT":  recordWrite("PATCH config:APP_PORT", http.StatusOK, false),
-		"POST /v1/admin/services/svc-1/flags":              recordWrite("POST flag", http.StatusCreated, false),
-		"PATCH /v1/admin/services/svc-1/flags/ENABLE_BETA": recordWrite("PATCH flag:ENABLE_BETA", http.StatusOK, false),
+	}
+	for _, svcID := range []string{"svc-1", "svc-created-1"} {
+		routes["GET /v1/admin/services/"+svcID+"/secrets"] = getResources
+		routes["GET /v1/admin/services/"+svcID+"/configs"] = getResources
+		routes["GET /v1/admin/services/"+svcID+"/flags"] = getResources
+		routes["POST /v1/admin/services/"+svcID+"/secrets"] = recordWrite("POST secret", http.StatusCreated, true)
+		routes["POST /v1/admin/services/"+svcID+"/configs"] = recordWrite("POST config", http.StatusCreated, true)
+		routes["PATCH /v1/admin/services/"+svcID+"/configs/APP_PORT"] = recordWrite("PATCH config:APP_PORT", http.StatusOK, false)
+		routes["POST /v1/admin/services/"+svcID+"/flags"] = recordWrite("POST flag", http.StatusCreated, false)
+		routes["PATCH /v1/admin/services/"+svcID+"/flags/ENABLE_BETA"] = recordWrite("PATCH flag:ENABLE_BETA", http.StatusOK, false)
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -291,4 +294,78 @@ func TestRunPush_SurfacesClearPermissionErrorOn403(t *testing.T) {
 	assert.Equal(t, 3, ce.Code)
 	assert.Contains(t, ce.Msg, "permission denied")
 	assert.Contains(t, ce.Msg, "sandbox")
+}
+
+func TestRunPush_MobileServiceCreatedWithMobileKind(t *testing.T) {
+	envs := []api.ProjectEnvironment{
+		{Slug: "sandbox", EnvClass: "non_prod", Level: 4, Enabled: true, IsImportSource: true},
+	}
+	srv, writes, _ := newSharedPushServer(t, envs, nil, map[string][]api.Resource{}, false)
+
+	mobileWx := `workspace {
+  tenant  = "11111111-1111-1111-1111-111111111111"
+  project = "22222222-2222-2222-2222-222222222222"
+}
+
+service "ios-app" {
+  id   = ""
+  type = "mobile"
+}
+
+config "APP_PORT" {
+  service = "ios-app"
+  value   = "8080"
+}
+
+flag "ENABLE_BETA" {
+  service = "ios-app"
+  value   = "true"
+}
+`
+	var out bytes.Buffer
+	env := &cmd.Env{Client: api.NewClient(srv.URL, srv.Client()), Out: &out}
+	path := writeWxFile(t, t.TempDir(), ".wx", mobileWx)
+
+	require.NoError(t, cmd.RunPush(context.Background(), env, cmd.PushOptions{WxPath: path}))
+	assert.Equal(t, []string{
+		"POST service:ios-app@sandbox kind=mobile umbrella=false",
+		"POST config",
+		"POST flag",
+	}, *writes)
+}
+
+func TestRunPush_MobileServiceRejectsSecrets(t *testing.T) {
+	envs := []api.ProjectEnvironment{
+		{Slug: "sandbox", EnvClass: "non_prod", Level: 4, Enabled: true, IsImportSource: true},
+	}
+	srv, writes, _ := newSharedPushServer(t, envs, nil, map[string][]api.Resource{}, false)
+
+	mobileSecretWx := `workspace {
+  tenant  = "11111111-1111-1111-1111-111111111111"
+  project = "22222222-2222-2222-2222-222222222222"
+}
+
+service "ios-app" {
+  id   = ""
+  type = "mobile"
+}
+
+secret "JWT_SECRET" {
+  service = "ios-app"
+  value   = "never-allowed"
+}
+`
+	path := writeWxFile(t, t.TempDir(), ".wx", mobileSecretWx)
+
+	for _, dryRun := range []bool{false, true} {
+		var out bytes.Buffer
+		env := &cmd.Env{Client: api.NewClient(srv.URL, srv.Client()), Out: &out}
+		err := cmd.RunPush(context.Background(), env, cmd.PushOptions{WxPath: path, DryRun: dryRun})
+		var ce *clierror.CLIError
+		require.ErrorAs(t, err, &ce)
+		assert.Equal(t, 2, ce.Code)
+		assert.Contains(t, ce.Msg, "mobile")
+		assert.Contains(t, ce.Msg, "secret")
+	}
+	assert.Empty(t, *writes, "no API writes may occur when mobile service declares a secret")
 }

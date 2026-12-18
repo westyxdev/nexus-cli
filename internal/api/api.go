@@ -67,6 +67,8 @@ func mapForbiddenReason(body []byte) string {
 		return "snapshots are not available on this tier - enable the Snapshots add-on (Small+) or upgrade to Large tier"
 	case "tenant_access_denied":
 		return "forbidden: you are not a member of the configured tenant (check .westyx/config or run 'westyx tenant set')"
+	case "sse_not_supported_for_mobile_service":
+		return "forbidden: SSE streaming is not supported for mobile services - use polling (/v1/sync) (sse_not_supported_for_mobile_service)"
 	default:
 		if er.Error != "" {
 			return "forbidden: " + er.Error
@@ -190,11 +192,35 @@ func (c *Client) sendWith(ctx context.Context, hc *http.Client, method, url stri
 	return resp, nil
 }
 
+const errCodeMobileCannotUseWIF = "mobile_cannot_use_wif"
+
+func mapBadRequestReason(body []byte) string {
+	var er struct {
+		Error string `json:"error"`
+	}
+	json.Unmarshal(body, &er) //nolint:errcheck
+	switch er.Error {
+	case "mobile_cannot_use_secrets":
+		return "mobile services cannot store secrets or secret references (mobile_cannot_use_secrets)"
+	case errCodeMobileCannotUseWIF:
+		return "mobile services cannot use Workload Identity Federation (WIF) - use api_key auth mode (mobile_cannot_use_wif)"
+	case "mobile_cannot_use_sk_key":
+		return "mobile services cannot use backend (wxs_) API keys - use a public (wxp_) frontend key instead (mobile_cannot_use_sk_key)"
+	default:
+		return ""
+	}
+}
+
 // statusError reads the response body and returns the one canonical
 // unexpected-status error, deriving method+path from the request so the
 // message is uniform across every endpoint.
 func statusError(resp *http.Response) error {
 	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusBadRequest {
+		if msg := mapBadRequestReason(b); msg != "" {
+			return fmt.Errorf("%s %s: %s", resp.Request.Method, resp.Request.URL.Path, msg)
+		}
+	}
 	return fmt.Errorf("%s %s: server returned %d: %s",
 		resp.Request.Method, resp.Request.URL.Path, resp.StatusCode, string(b))
 }
@@ -876,6 +902,8 @@ func mapTokenExchangeError(status int, body []byte) (code, msg string) {
 		return code, "you are not a member of this service's project"
 	case "frontend_cannot_use_wif":
 		return code, "frontend services cannot use Developer WIF"
+	case errCodeMobileCannotUseWIF:
+		return code, "mobile services cannot use Workload Identity Federation (WIF)"
 	case "service_endpoint_required":
 		return code, "this request reached the wrong host - Developer WIF exchanges against the service's own endpoint"
 	case "wif_token_exchange_failed":
