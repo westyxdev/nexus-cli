@@ -971,3 +971,33 @@ func TestRunDevRunArgs_AdHocWithoutWxFailsOnAuthError(t *testing.T) {
 		t.Errorf("exit code = %d, want 3 (err=%v)", clierror.ExitCode(err), err)
 	}
 }
+
+func TestRunDevRunArgs_RefusesCredentialOwnedByOtherProfile(t *testing.T) {
+	dir := t.TempDir()
+	credsDir := t.TempDir()
+	if err := devcreds.Save(credsDir, []devcreds.Entry{{
+		ServiceID: "s-1", ServiceName: "arcade-api", ProjectID: "p-1",
+		Endpoint: "https://arcade.westyx.dev", Token: "tok", ExpiresAt: time.Now().Add(8 * time.Hour),
+		Profile: "work",
+	}}); err != nil {
+		t.Fatalf("save creds: %v", err)
+	}
+
+	env := devRunEnv(t, dir)
+	env.ProjectID = "p-1"
+	env.CredsDir = credsDir
+	env.Service = "arcade-api"
+	env.Profile = "default"
+
+	offline := &fakeRunAPI{serviceErr: errors.New("dial tcp: connection refused")}
+	var ran bool
+	err := RunDevRunArgs(context.Background(), env, offline, "", []string{"echo", "ok"}, "", DevRunExec{
+		RunArgs: func(_ context.Context, _, _, _ []string) error { ran = true; return nil },
+	})
+	if err == nil || ran {
+		t.Fatalf("expected profile mismatch error before running: ran=%v err=%v", ran, err)
+	}
+	if !strings.Contains(err.Error(), `belongs to profile "work"`) {
+		t.Errorf("expected profile ownership error, got: %v", err)
+	}
+}

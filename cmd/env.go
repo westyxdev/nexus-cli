@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/westyxdev/nexus-cli/internal/api"
 	"github.com/westyxdev/nexus-cli/internal/auth"
+	"github.com/westyxdev/nexus-cli/internal/clierror"
 	"github.com/westyxdev/nexus-cli/internal/config"
 	"github.com/westyxdev/nexus-cli/internal/endpoint"
 	"github.com/westyxdev/nexus-cli/internal/httpdebug"
@@ -49,11 +50,49 @@ type Env struct {
 
 	// CredsDir holds dev-credentials.json; "" when the config dir is unknown.
 	CredsDir string
+	// Profile is the resolved profile name for this invocation.
+	Profile string
+}
+
+// resolveProfile resolves the explicit profile override in precedence order:
+// --profile flag > WESTYX_PROFILE env var > "" (meaning use active_profile).
+func resolveProfile(cmd *cobra.Command) (string, error) {
+	var raw string
+	if cmd != nil {
+		if flagVal, _ := cmd.Flags().GetString("profile"); strings.TrimSpace(flagVal) != "" {
+			raw = strings.TrimSpace(flagVal)
+		}
+	}
+	if raw == "" {
+		if envVal := strings.TrimSpace(os.Getenv("WESTYX_PROFILE")); envVal != "" {
+			raw = envVal
+		}
+	}
+	if raw != "" {
+		if err := config.ValidateProfileName(raw); err != nil {
+			return "", clierror.ErrUsage(err.Error())
+		}
+	}
+	return raw, nil
 }
 
 // newEnv builds an Env from a cobra command, opening config exactly once.
 func newEnv(cmd *cobra.Command) (*Env, error) {
-	store, err := config.Open()
+	explicitProfile, err := resolveProfile(cmd)
+	if err != nil {
+		return nil, err
+	}
+	store, err := config.OpenProfile(explicitProfile)
+	if err != nil {
+		return nil, err
+	}
+	profileName, err := store.ProfileName()
+	if err != nil {
+		return nil, err
+	}
+	// Pin the Store to the resolved profile so concurrent `westyx profile use`
+	// cannot redirect token refreshes or saves to another profile mid-command.
+	store, err = config.OpenProfile(profileName)
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +134,7 @@ func newEnv(cmd *cobra.Command) (*Env, error) {
 
 	return &Env{
 		CredsDir:          credsDir,
+		Profile:           profileName,
 		Client:            client,
 		Store:             store,
 		TenantID:          tenantID,

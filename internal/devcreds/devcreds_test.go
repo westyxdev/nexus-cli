@@ -220,3 +220,47 @@ func TestEntry_Reaches(t *testing.T) {
 		})
 	}
 }
+
+func TestProfileIsolation_UpsertFilterAndRemove(t *testing.T) {
+	exp := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	eDefaultLegacy := entry("svc-1", "api-default", "https://api-a.westyx.dev", exp) // Profile == "" -> "default"
+	eWork := entry("svc-2", "api-work", "https://api-b.westyx.dev", exp)
+	eWork.Profile = "work"
+	eWork.Token = "work-tok"
+
+	var entries []devcreds.Entry
+	entries = devcreds.Upsert(entries, eDefaultLegacy)
+	entries = devcreds.Upsert(entries, eWork)
+	require.Len(t, entries, 2, "distinct services across profiles stay isolated")
+
+	// Same (service_id, endpoint) overwrites in place so SDKs never see duplicate endpoints.
+	eSameEndpoint := entry("svc-1", "api-default", "https://api-a.westyx.dev", exp)
+	eSameEndpoint.Profile = "work"
+	eSameEndpoint.Token = "work-override-tok"
+	entries = devcreds.Upsert(entries, eSameEndpoint)
+	require.Len(t, entries, 2, "same (service_id, endpoint) must replace in place for SDK compatibility")
+	assert.Equal(t, "work-override-tok", entries[0].Token)
+	assert.Equal(t, "work", entries[0].Profile)
+
+	// Restore distinct default + work entries for filter/remove assertions.
+	eDefaultLegacy.Profile = "default"
+	eDefaultLegacy.Token = "def-tok"
+	entries = devcreds.Upsert(entries, eDefaultLegacy)
+
+	defOnly := devcreds.FilterByProfile(entries, "default")
+	require.Len(t, defOnly, 1)
+	assert.Equal(t, "def-tok", defOnly[0].Token)
+
+	workOnly := devcreds.FilterByProfile(entries, "work")
+	require.Len(t, workOnly, 1)
+	assert.Equal(t, "work-tok", workOnly[0].Token)
+
+	afterServiceRemove := devcreds.RemoveByServiceInProfile(entries, "api-work", "work")
+	require.Len(t, afterServiceRemove, 1)
+	assert.Equal(t, "def-tok", afterServiceRemove[0].Token)
+
+	entries = devcreds.Upsert(entries, eWork)
+	afterProfileRemove := devcreds.RemoveByProfile(entries, "default")
+	require.Len(t, afterProfileRemove, 1)
+	assert.Equal(t, "work-tok", afterProfileRemove[0].Token)
+}

@@ -64,7 +64,7 @@ func RunDevTeardown(_ context.Context, env *Env, credsDir string, service string
 
 func teardownService(env *Env, credsDir string, entries []devcreds.Entry, service string) error {
 	before := len(entries)
-	entries = devcreds.RemoveByService(entries, service)
+	entries = devcreds.RemoveByServiceInProfile(entries, service, env.Profile)
 	if len(entries) == before {
 		fmt.Fprintf(env.Out, "No Developer WIF credentials found for service %q - nothing to remove.\n", service)
 		return nil
@@ -77,11 +77,17 @@ func teardownService(env *Env, credsDir string, entries []devcreds.Entry, servic
 }
 
 func teardownAll(env *Env, credsDir string, entries []devcreds.Entry, yes bool) error {
+	profile := devcreds.EffectiveProfile(env.Profile)
+	profileEntries := devcreds.FilterByProfile(entries, profile)
+	if len(profileEntries) == 0 {
+		fmt.Fprintf(env.Out, "No Developer WIF credentials found for profile %q - nothing to remove.\n", profile)
+		return nil
+	}
 	proceed, gerr := Gate(env.In, env.Out, GateOpts{
 		Yes:         yes,
 		Default:     false,
-		Prompt:      fmt.Sprintf("⚠ This will remove %d Developer WIF credential entries. Continue?", len(entries)),
-		NoTTYReason: fmt.Sprintf("%s exists. Refusing to remove all credentials without --yes.", devcreds.Path(credsDir)),
+		Prompt:      fmt.Sprintf("⚠ This will remove %d Developer WIF credential entries for profile %q. Continue?", len(profileEntries), profile),
+		NoTTYReason: fmt.Sprintf("%s exists. Refusing to remove profile %q credentials without --yes.", devcreds.Path(credsDir), profile),
 	})
 	if gerr != nil {
 		return gerr
@@ -89,9 +95,10 @@ func teardownAll(env *Env, credsDir string, entries []devcreds.Entry, yes bool) 
 	if !proceed {
 		return nil
 	}
-	if err := devcreds.Save(credsDir, []devcreds.Entry{}); err != nil {
+	remaining := devcreds.RemoveByProfile(entries, profile)
+	if err := devcreds.Save(credsDir, remaining); err != nil {
 		return err
 	}
-	fmt.Fprintln(env.Out, "✓ All Developer WIF credentials removed.")
+	fmt.Fprintf(env.Out, "✓ Developer WIF credentials removed for profile %q.\n", profile)
 	return nil
 }

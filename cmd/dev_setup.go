@@ -307,6 +307,14 @@ func devSetupCredentials(ctx context.Context, env *Env, setupAPI DevSetupAPI, op
 			failed, lastErr = append(failed, target), err
 			continue
 		}
+		for _, existing := range entries {
+			if existing.ServiceID == entry.ServiceID && existing.Endpoint == entry.Endpoint &&
+				devcreds.EffectiveProfile(existing.Profile) != devcreds.EffectiveProfile(entry.Profile) {
+				fmt.Fprintf(env.Err, "⚠ Replaced Developer WIF credential for %s (previously owned by profile %q).\n",
+					entry.ServiceName, devcreds.EffectiveProfile(existing.Profile))
+				break
+			}
+		}
 		entries = devcreds.Upsert(entries, entry)
 		issued = append(issued, entry)
 		devSetupReport(env, entry)
@@ -365,6 +373,7 @@ func issueDevCredential(ctx context.Context, env *Env, setupAPI DevSetupAPI, oid
 		Environments: result.AllowedEnvironments,
 		ServiceKind:  svc.Kind,
 		ServiceEnv:   svc.Env,
+		Profile:      env.Profile,
 	}, nil
 }
 

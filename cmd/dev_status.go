@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/westyxdev/nexus-cli/internal/config"
 	"github.com/westyxdev/nexus-cli/internal/devcreds"
 )
 
@@ -16,26 +17,44 @@ var devStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show Developer WIF credential state",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		base, err := os.UserConfigDir()
+		explicitProfile, err := resolveProfile(cmd)
 		if err != nil {
 			return err
 		}
-		dir := base + "/westyx"
-		entries, err := devcreds.Load(dir)
+		store, err := config.OpenProfile(explicitProfile)
 		if err != nil {
 			return err
+		}
+		profileName, err := store.ProfileName()
+		if err != nil {
+			return err
+		}
+		entries, err := devcreds.Load(store.Dir())
+		if err != nil {
+			return err
+		}
+		all, _ := cmd.Flags().GetBool("all")
+		if !all && entries != nil {
+			entries = devcreds.FilterByProfile(entries, profileName)
 		}
 		format, _ := cmd.Flags().GetString("format")
-		return RunDevStatus(entries, os.Stdout, format)
+		return RunDevStatusWithOptions(entries, os.Stdout, format, all)
 	},
 }
 
 func init() {
+	devStatusCmd.Flags().Bool("all", false, "Show Developer WIF credentials across all profiles")
 	devCmd.AddCommand(devStatusCmd)
 }
 
 // RunDevStatus renders the credential list. Accepts nil (absent file) or empty slice.
 func RunDevStatus(entries []devcreds.Entry, out io.Writer, format string) error {
+	return RunDevStatusWithOptions(entries, out, format, false)
+}
+
+// RunDevStatusWithOptions renders the credential list, optionally including a
+// profile column when showAll is true.
+func RunDevStatusWithOptions(entries []devcreds.Entry, out io.Writer, format string, showAll bool) error {
 	now := time.Now()
 	switch format {
 	case "json":
@@ -47,18 +66,31 @@ func RunDevStatus(entries []devcreds.Entry, out io.Writer, format string) error 
 		if len(entries) == 0 {
 			return nil
 		}
-		return devStatusPlain(entries, out, now)
+		return devStatusPlain(entries, out, now, showAll)
 	default:
 		if len(entries) == 0 {
 			fmt.Fprintln(out, "No Developer WIF credentials configured. Run `westyx dev setup --service=<name>`.")
 			return nil
 		}
-		return devStatusTable(entries, out, now)
+		return devStatusTable(entries, out, now, showAll)
 	}
 }
 
-func devStatusTable(entries []devcreds.Entry, out io.Writer, now time.Time) error {
+func devStatusTable(entries []devcreds.Entry, out io.Writer, now time.Time, showAll bool) error {
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	if showAll {
+		fmt.Fprintln(tw, "PROFILE\tSERVICE\tENDPOINT\tEXPIRES\tSTATUS")
+		for _, e := range entries {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				devcreds.EffectiveProfile(e.Profile),
+				e.ServiceName,
+				e.Endpoint,
+				formatExpiry(e.ExpiresAt, now),
+				credStatus(e, now),
+			)
+		}
+		return tw.Flush()
+	}
 	fmt.Fprintln(tw, "SERVICE\tENDPOINT\tEXPIRES\tSTATUS")
 	for _, e := range entries {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
@@ -71,15 +103,20 @@ func devStatusTable(entries []devcreds.Entry, out io.Writer, now time.Time) erro
 	return tw.Flush()
 }
 
-func devStatusPlain(entries []devcreds.Entry, out io.Writer, now time.Time) error {
+func devStatusPlain(entries []devcreds.Entry, out io.Writer, now time.Time, showAll bool) error {
 	for _, e := range entries {
-		fmt.Fprintf(out, "%s\t%s\t%s\n", e.ServiceName, e.Endpoint, credStatus(e, now))
+		if showAll {
+			fmt.Fprintf(out, "%s\t%s\t%s\t%s\n", devcreds.EffectiveProfile(e.Profile), e.ServiceName, e.Endpoint, credStatus(e, now))
+		} else {
+			fmt.Fprintf(out, "%s\t%s\t%s\n", e.ServiceName, e.Endpoint, credStatus(e, now))
+		}
 	}
 	return nil
 }
 
 func devStatusJSON(entries []devcreds.Entry, out io.Writer, now time.Time) error {
 	type row struct {
+		Profile      string   `json:"profile"`
 		ServiceID    string   `json:"service_id"`
 		ServiceName  string   `json:"service_name"`
 		TenantID     string   `json:"tenant_id"`
@@ -93,6 +130,7 @@ func devStatusJSON(entries []devcreds.Entry, out io.Writer, now time.Time) error
 	rows := make([]row, len(entries))
 	for i, e := range entries {
 		rows[i] = row{
+			Profile:      devcreds.EffectiveProfile(e.Profile),
 			ServiceID:    e.ServiceID,
 			ServiceName:  e.ServiceName,
 			TenantID:     e.TenantID,

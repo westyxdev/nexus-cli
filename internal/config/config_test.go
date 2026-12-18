@@ -122,3 +122,107 @@ func TestPath_ReturnsExpectedLocation(t *testing.T) {
 		t.Errorf("Path() = %q, want %q", store.Path(), want)
 	}
 }
+
+func TestV1Migration_LoadsAsDefaultAndPersistsV2OnSave(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "westyx")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	v1JSON := `{"auth":{"access_token":"v1-tok","refresh_token":"v1-ref","user_email":"v1@example.com"},"context":{"tenant":{"id":"t-1","name":"Acme"}},"endpoint":"https://v1.westyx.dev"}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(v1JSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := config.OpenAt(dir)
+	if err != nil {
+		t.Fatalf("OpenAt: %v", err)
+	}
+	cfg, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Auth.AccessToken != "v1-tok" || cfg.Context.Tenant.ID != "t-1" || cfg.Endpoint != "https://v1.westyx.dev" {
+		t.Fatalf("migrated config mismatch: %+v", cfg)
+	}
+	active, err := store.ActiveProfile()
+	if err != nil || active != config.DefaultProfile {
+		t.Fatalf("ActiveProfile = %q (err=%v), want %q", active, err, config.DefaultProfile)
+	}
+
+	// Saving a second profile migrates disk format to v2 while preserving default.
+	workStore, err := config.OpenAtProfile(dir, "work")
+	if err != nil {
+		t.Fatalf("OpenAtProfile: %v", err)
+	}
+	if err := workStore.Save(&config.Config{Auth: config.AuthConfig{UserEmail: "work@example.com"}}); err != nil {
+		t.Fatalf("workStore.Save: %v", err)
+	}
+
+	gotDefault, err := store.Load()
+	if err != nil || gotDefault.Auth.UserEmail != "v1@example.com" {
+		t.Fatalf("default profile corrupted after saving work: %+v (err=%v)", gotDefault, err)
+	}
+	gotWork, err := workStore.Load()
+	if err != nil || gotWork.Auth.UserEmail != "work@example.com" {
+		t.Fatalf("work profile mismatch: %+v (err=%v)", gotWork, err)
+	}
+}
+
+func TestProfileLifecycle_ListUseDeleteAndValidation(t *testing.T) {
+	if err := config.ValidateProfileName("bad name!"); err == nil {
+		t.Fatal("expected invalid profile name error")
+	}
+	if err := config.ValidateProfileName("-starts-with-dash"); err == nil {
+		t.Fatal("expected leading dash to be rejected")
+	}
+	if err := config.ValidateProfileName("work_prod-1"); err != nil {
+		t.Fatalf("unexpected error for valid name: %v", err)
+	}
+
+	dir := filepath.Join(t.TempDir(), "westyx")
+	defStore, _ := config.OpenAtProfile(dir, "default")
+	_ = defStore.Save(&config.Config{Auth: config.AuthConfig{UserEmail: "def@example.com"}})
+	workStore, _ := config.OpenAtProfile(dir, "work")
+	_ = workStore.Save(&config.Config{Auth: config.AuthConfig{UserEmail: "work@example.com"}, Endpoint: "https://work.westyx.dev"})
+	stagingStore, _ := config.OpenAtProfile(dir, "staging")
+	_ = stagingStore.Save(&config.Config{Auth: config.AuthConfig{UserEmail: "stg@example.com"}})
+
+	rootStore, _ := config.OpenAt(dir)
+	if err := rootStore.SetActiveProfile("work"); err != nil {
+		t.Fatalf("SetActiveProfile: %v", err)
+	}
+	list, err := rootStore.ListProfiles()
+	if err != nil || len(list) != 3 {
+		t.Fatalf("ListProfiles = %+v (err=%v)", list, err)
+	}
+	if list[0].Name != "default" || list[1].Name != "staging" || list[2].Name != "work" || !list[2].Active {
+		t.Fatalf("unexpected list order/active: %+v", list)
+	}
+
+	// Deleting active profile falls back to "default" when present.
+	if err := rootStore.DeleteProfile("work"); err != nil {
+		t.Fatalf("DeleteProfile(work): %v", err)
+	}
+	active, _ := rootStore.ActiveProfile()
+	if active != "default" {
+		t.Fatalf("active after deleting work = %q, want default", active)
+	}
+
+	// Deleting "default" falls back to first remaining alphabetically ("staging").
+	if err := rootStore.DeleteProfile("default"); err != nil {
+		t.Fatalf("DeleteProfile(default): %v", err)
+	}
+	active, _ = rootStore.ActiveProfile()
+	if active != "staging" {
+		t.Fatalf("active after deleting default = %q, want staging", active)
+	}
+
+	// Deleting the last profile clears active_profile.
+	if err := rootStore.DeleteProfile("staging"); err != nil {
+		t.Fatalf("DeleteProfile(staging): %v", err)
+	}
+	active, _ = rootStore.ActiveProfile()
+	if active != "" {
+		t.Fatalf("active after deleting last profile = %q, want empty", active)
+	}
+}

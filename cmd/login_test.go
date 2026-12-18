@@ -322,6 +322,57 @@ func TestLogin_PersistsEndpointOnlyWhenExplicit(t *testing.T) {
 	})
 }
 
+func TestLogin_ExplicitProfilePreservesActiveAndIsolatesTokens(t *testing.T) {
+	h := newLoginHarness(t,
+		[]map[string]any{{"id": "t-work", "name": "WorkTenant", "tenant_role": "owner"}},
+		[]map[string]any{},
+	)
+	// Seed existing active default profile.
+	defStore, err := config.OpenAtProfile(h.configDir, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := defStore.Save(&config.Config{
+		Auth: config.AuthConfig{AccessToken: "def-tok", RefreshToken: "def-ref", UserEmail: "def@example.com"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	err = cmd.RunLoginWithOptions(context.Background(), cmd.LoginOptions{
+		Endpoint:        h.ep,
+		DoAuth:          h.doAuth,
+		ConfigDir:       h.configDir,
+		Out:             &out,
+		ErrOut:          &errOut,
+		Profile:         "work",
+		ExplicitProfile: true,
+	})
+	if err != nil {
+		t.Fatalf("RunLoginWithOptions error: %v", err)
+	}
+
+	// Active profile must remain default, and hint must be printed.
+	active, _ := defStore.ActiveProfile()
+	if active != "default" {
+		t.Errorf("ActiveProfile = %q, want default", active)
+	}
+	if !strings.Contains(out.String(), "Run 'westyx profile use work' to make it default") {
+		t.Errorf("expected profile switch hint in output, got: %q", out.String())
+	}
+
+	// Default tokens remain untouched; work tokens saved separately.
+	defCfg, _ := defStore.Load()
+	if defCfg.Auth.AccessToken != "def-tok" {
+		t.Errorf("default token overwritten: %q", defCfg.Auth.AccessToken)
+	}
+	workStore, _ := config.OpenAtProfile(h.configDir, "work")
+	workCfg, _ := workStore.Load()
+	if workCfg.Context.Tenant.ID != "t-work" {
+		t.Errorf("work tenant = %q, want t-work", workCfg.Context.Tenant.ID)
+	}
+}
+
 // Compile-time check that RunLogin is exported with expected signature.
 var _ = cmd.RunLogin
 var _ io.Writer
