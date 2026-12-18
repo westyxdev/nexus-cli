@@ -95,38 +95,46 @@ func RunProfileList(configDir string, out io.Writer, format string) error {
 	case "json":
 		return json.NewEncoder(out).Encode(profiles)
 	case "plain":
-		for _, p := range profiles {
-			marker := " "
-			if p.Active {
-				marker = "*"
-			}
-			tenantName := ""
-			if p.Tenant != nil {
-				tenantName = p.Tenant.Name
-			}
-			fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\n", marker, p.Name, p.UserEmail, tenantName, p.Endpoint)
-		}
-		return nil
+		return profileListPlain(profiles, out)
 	default:
-		if len(profiles) == 0 {
-			fmt.Fprintln(out, "No profiles configured. Run `westyx login` to authenticate.")
-			return nil
-		}
-		tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "ACTIVE\tNAME\tUSER\tTENANT\tENDPOINT")
-		for _, p := range profiles {
-			marker := ""
-			if p.Active {
-				marker = "*"
-			}
-			tenantName := ""
-			if p.Tenant != nil {
-				tenantName = p.Tenant.Name
-			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", marker, p.Name, p.UserEmail, tenantName, p.Endpoint)
-		}
-		return tw.Flush()
+		return profileListTable(profiles, out)
 	}
+}
+
+func profileTenantName(p config.ProfileSummary) string {
+	if p.Tenant == nil {
+		return ""
+	}
+	return p.Tenant.Name
+}
+
+func profileActiveMarker(active bool, inactive string) string {
+	if active {
+		return "*"
+	}
+	return inactive
+}
+
+func profileListPlain(profiles []config.ProfileSummary, out io.Writer) error {
+	for _, p := range profiles {
+		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\n",
+			profileActiveMarker(p.Active, " "), p.Name, p.UserEmail, profileTenantName(p), p.Endpoint)
+	}
+	return nil
+}
+
+func profileListTable(profiles []config.ProfileSummary, out io.Writer) error {
+	if len(profiles) == 0 {
+		fmt.Fprintln(out, "No profiles configured. Run `westyx login` to authenticate.")
+		return nil
+	}
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ACTIVE\tNAME\tUSER\tTENANT\tENDPOINT")
+	for _, p := range profiles {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+			profileActiveMarker(p.Active, ""), p.Name, p.UserEmail, profileTenantName(p), p.Endpoint)
+	}
+	return tw.Flush()
 }
 
 // RunProfileUse sets active_profile to name.
