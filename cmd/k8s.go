@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/westyxdev/nexus-cli/internal/api"
@@ -28,10 +29,14 @@ const (
 	k8sAPIVersionESO     = "external-secrets.io/v1"
 	k8sPlaceholderAPIKey = "<replace-with-wxs-read-only-key>"
 	k8sAPIKeyComment     = "# Replace the placeholder below with a Nexus backend API key (wxs_ prefix; env-scope read-only recommended). Never commit real keys to Git.\n"
-	k8sESOBridgeBaseURL  = "https://nexus-k8s-operator.nexus-system.svc:9443/v1/connections"
-	k8sESOBridgeCAConfig = "nexus-eso-bridge-ca"
-	k8sESOBridgeCAKey    = "ca.crt"
-	k8sMaxSlugLen        = 40
+	k8sESOBridgeBaseURL               = "https://nexus-k8s-operator.nexus-system.svc:9443/v1/connections"
+	k8sESOBridgeCAConfig              = "nexus-eso-bridge-ca"
+	k8sESOBridgeCAKey                 = "ca.crt"
+	k8sESOBridgeTLSSecret             = "nexus-eso-bridge-tls"
+	k8sDefaultOperatorRefreshInterval = "5m"
+	k8sDefaultESORefreshInterval      = "1m"
+	k8sMinOperatorRefreshInterval     = 30 * time.Second
+	k8sMaxSlugLen                     = 40
 )
 
 var (
@@ -58,6 +63,7 @@ type K8sInitOpts struct {
 	CallerSA          string
 	TokenSecret       string
 	Connection        string
+	RefreshInterval   string
 	RolloutDeployment string
 	OutputFile        string
 	Force             bool
@@ -124,6 +130,7 @@ type k8sRollout struct {
 type k8sNexusSecretSpec struct {
 	Endpoint        string          `yaml:"endpoint"`
 	Auth            k8sNexusAuth    `yaml:"auth"`
+	RefreshInterval string          `yaml:"refreshInterval"`
 	TargetSecret    k8sTargetSecret `yaml:"targetSecret"`
 	TargetConfigMap *k8sNameRef     `yaml:"targetConfigMap,omitempty"`
 	Rollout         *k8sRollout     `yaml:"rollout,omitempty"`
@@ -282,6 +289,7 @@ func readK8sInitOpts(cmd *cobra.Command) K8sInitOpts {
 	callerSA, _ := cmd.Flags().GetString("caller-sa")
 	tokenSecret, _ := cmd.Flags().GetString("token-secret")
 	connection, _ := cmd.Flags().GetString("connection")
+	refreshInterval, _ := cmd.Flags().GetString("refresh-interval")
 	rolloutDeployment, _ := cmd.Flags().GetString("rollout-deployment")
 	outputFile, _ := cmd.Flags().GetString("output-file")
 	force, _ := cmd.Flags().GetBool("force")
@@ -299,6 +307,7 @@ func readK8sInitOpts(cmd *cobra.Command) K8sInitOpts {
 		CallerSA:          strings.TrimSpace(callerSA),
 		TokenSecret:       strings.TrimSpace(tokenSecret),
 		Connection:        strings.TrimSpace(connection),
+		RefreshInterval:   strings.TrimSpace(refreshInterval),
 		RolloutDeployment: strings.TrimSpace(rolloutDeployment),
 		OutputFile:        strings.TrimSpace(outputFile),
 		Force:             force,
@@ -318,6 +327,7 @@ type resolvedK8sConfig struct {
 	callerSA          string
 	tokenSecret       string
 	connection        string
+	refreshInterval   string
 	rolloutDeployment string
 }
 
@@ -346,24 +356,69 @@ func RunK8sInit(ctx context.Context, env *Env, svcAPI K8sServiceAPI, opts K8sIni
 		}
 	}
 
-	if !env.Quiet && cfg.auth == k8sAuthWIF && (cfg.mode == k8sModeOperator || cfg.mode == k8sModeESOBridge) {
-		errOut := env.Err
-		if errOut == nil {
-			errOut = env.Out
-		}
-		serviceArg := "<service-id-or-name>"
-		if cfg.serviceLabel != "" {
-			serviceArg = cfg.serviceLabel
-		}
-		fmt.Fprintf(
-			errOut,
-			"Hint: Create the matching Kubernetes WIF trust policy:\n  westyx wif trust-policy create --service %s --provider kubernetes --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:%s:%s\n",
-			serviceArg,
-			cfg.namespace,
-			cfg.sa,
-		)
+	if !env.Quiet && env.Err != nil {
+		writeK8sInitHints(env.Err, cfg)
 	}
 	return nil
+}
+
+func writeK8sInitHints(w io.Writer, cfg resolvedK8sConfig) {
+	serviceArg := defaultIfEmpty(cfg.serviceLabel, "<service-id-or-name>")
+
+	switch cfg.mode {
+	case k8sModeOperator:
+		if cfg.auth != k8sAuthWIF {
+			return
+		}
+		fmt.Fprintf(
+			w,
+			"Hint: Prerequisites before applying these manifests:\n"+
+				"  1. Ensure ServiceAccount %q exists in namespace %q:\n"+
+				"     kubectl -n %s create serviceaccount %s\n"+
+				"  2. Create the Kubernetes WIF trust policy FIRST (required before starting WIF migration):\n"+
+				"     westyx wif trust-policy create --service %s --provider kubernetes --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:%s:%s\n"+
+				"  3. If the service currently uses API keys, start WIF migration after the trust policy exists:\n"+
+				"     westyx service auth-migration start %s --target wif\n",
+			cfg.sa, cfg.namespace,
+			cfg.namespace, cfg.sa,
+			serviceArg, cfg.namespace, cfg.sa,
+			serviceArg,
+		)
+	case k8sModeESOBridge:
+		if cfg.auth == k8sAuthWIF {
+			fmt.Fprintf(
+				w,
+				"Hint: Prerequisites before applying these manifests:\n"+
+					"  1. Ensure both ServiceAccounts exist in namespace %q (WIF identity %q and ESO caller %q):\n"+
+					"     kubectl -n %s create serviceaccount %s\n"+
+					"     kubectl -n %s create serviceaccount %s\n"+
+					"  2. Enable the operator ESO bridge in Helm (--set mode=all --set esoBridge.enabled=true --set esoBridge.tlsSecretName=%s, or mode=eso-bridge for bridge-only), and publish the CA bundle in ConfigMap %q (key %q) in namespace %q.\n"+
+					"  3. Create the Kubernetes WIF trust policy FIRST (required before starting WIF migration):\n"+
+					"     westyx wif trust-policy create --service %s --provider kubernetes --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:%s:%s\n"+
+					"  4. If the service currently uses API keys, start WIF migration after the trust policy exists:\n"+
+					"     westyx service auth-migration start %s --target wif\n"+
+					"  5. If migrating from eso-webhook in the same namespace, pass a distinct --target-secret for side-by-side cutover or delete the old ExternalSecret first so creationPolicy: Owner does not conflict.\n",
+				cfg.namespace, cfg.sa, cfg.callerSA,
+				cfg.namespace, cfg.sa,
+				cfg.namespace, cfg.callerSA,
+				k8sESOBridgeTLSSecret, k8sESOBridgeCAConfig, k8sESOBridgeCAKey, cfg.namespace,
+				serviceArg, cfg.namespace, cfg.sa,
+				serviceArg,
+			)
+			return
+		}
+		fmt.Fprintf(
+			w,
+			"Hint: Prerequisites before applying these manifests:\n"+
+				"  1. Ensure ESO caller ServiceAccount %q exists in namespace %q:\n"+
+				"     kubectl -n %s create serviceaccount %s\n"+
+				"  2. Enable the operator ESO bridge in Helm (--set mode=all --set esoBridge.enabled=true --set esoBridge.tlsSecretName=%s, or mode=eso-bridge for bridge-only), and publish the CA bundle in ConfigMap %q (key %q) in namespace %q.\n"+
+				"  3. If migrating from eso-webhook in the same namespace, pass a distinct --target-secret for side-by-side cutover or delete the old ExternalSecret first so creationPolicy: Owner does not conflict.\n",
+			cfg.callerSA, cfg.namespace,
+			cfg.namespace, cfg.callerSA,
+			k8sESOBridgeTLSSecret, k8sESOBridgeCAConfig, k8sESOBridgeCAKey, cfg.namespace,
+		)
+	}
 }
 
 func resolveK8sConfig(ctx context.Context, env *Env, svcAPI K8sServiceAPI, opts K8sInitOpts) (resolvedK8sConfig, error) {
@@ -387,6 +442,11 @@ func resolveK8sConfig(ctx context.Context, env *Env, svcAPI K8sServiceAPI, opts 
 		return resolvedK8sConfig{}, err
 	}
 
+	refreshInterval, err := resolveK8sRefreshInterval(mode, opts.RefreshInterval)
+	if err != nil {
+		return resolvedK8sConfig{}, err
+	}
+
 	endpoint, slug, serviceLabel, err := resolveK8sServiceEndpoint(ctx, env, svcAPI, service, opts.Env, serviceURL)
 	if err != nil {
 		return resolvedK8sConfig{}, err
@@ -405,6 +465,7 @@ func resolveK8sConfig(ctx context.Context, env *Env, svcAPI K8sServiceAPI, opts 
 		callerSA:          defaultIfEmpty(strings.TrimSpace(opts.CallerSA), slug+"-eso-sa"),
 		tokenSecret:       defaultIfEmpty(strings.TrimSpace(opts.TokenSecret), slug+"-eso-bridge-token"),
 		connection:        defaultIfEmpty(strings.TrimSpace(opts.Connection), slug+"-conn"),
+		refreshInterval:   refreshInterval,
 		rolloutDeployment: rolloutDeployment,
 	}
 	if err := validateK8sResourceNames(cfg); err != nil {
@@ -445,6 +506,28 @@ func validateOperatorOnlyFlags(mode, targetConfigMap, rolloutDeployment string) 
 		return clierror.ErrUsage("--rollout-deployment is only supported with --mode operator")
 	}
 	return nil
+}
+
+func resolveK8sRefreshInterval(mode, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if mode == k8sModeOperator {
+			return k8sDefaultOperatorRefreshInterval, nil
+		}
+		return k8sDefaultESORefreshInterval, nil
+	}
+
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return "", clierror.ErrUsage(fmt.Sprintf("invalid --refresh-interval %q: must be a valid positive Go duration (e.g. 30s, 1m, 5m)", trimmed))
+	}
+	if d <= 0 {
+		return "", clierror.ErrUsage(fmt.Sprintf("invalid --refresh-interval %q: must be greater than zero", trimmed))
+	}
+	if mode == k8sModeOperator && d < k8sMinOperatorRefreshInterval {
+		return "", clierror.ErrUsage(fmt.Sprintf("invalid --refresh-interval %q: operator mode requires at least %s", trimmed, k8sMinOperatorRefreshInterval))
+	}
+	return trimmed, nil
 }
 
 func validateK8sResourceNames(cfg resolvedK8sConfig) error {
@@ -607,8 +690,9 @@ func buildOperatorManifests(cfg resolvedK8sConfig) []k8sYAMLDoc {
 	}
 
 	spec := k8sNexusSecretSpec{
-		Endpoint: cfg.endpoint,
-		Auth:     auth,
+		Endpoint:        cfg.endpoint,
+		Auth:            auth,
+		RefreshInterval: cfg.refreshInterval,
 		TargetSecret: k8sTargetSecret{
 			Name:              cfg.targetSecret,
 			Type:              "Opaque",
@@ -643,7 +727,8 @@ func buildOperatorManifests(cfg resolvedK8sConfig) []k8sYAMLDoc {
 
 func buildESOWebhookManifests(cfg resolvedK8sConfig) []k8sYAMLDoc {
 	secretName := cfg.slug + "-nexus-webhook-key"
-	storeName := cfg.slug + "-store"
+	storeName := cfg.slug + "-webhook-store"
+	externalSecretName := cfg.slug + "-webhook"
 
 	return []k8sYAMLDoc{
 		{
@@ -696,14 +781,15 @@ func buildESOWebhookManifests(cfg resolvedK8sConfig) []k8sYAMLDoc {
 			},
 		},
 		{
-			manifest: buildExternalSecretManifest(cfg.slug, cfg.namespace, storeName, cfg.targetSecret),
+			manifest: buildExternalSecretManifest(cfg, externalSecretName, storeName),
 		},
 	}
 }
 
 func buildESOBridgeManifests(cfg resolvedK8sConfig) []k8sYAMLDoc {
 	auth, secretDoc := buildNexusAuthAndSecret(cfg)
-	storeName := cfg.slug + "-store"
+	storeName := cfg.slug + "-bridge-store"
+	externalSecretName := cfg.slug + "-bridge"
 
 	docs := make([]k8sYAMLDoc, 0, 4)
 	if secretDoc != nil {
@@ -769,28 +855,28 @@ func buildESOBridgeManifests(cfg resolvedK8sConfig) []k8sYAMLDoc {
 			},
 		},
 		k8sYAMLDoc{
-			manifest: buildExternalSecretManifest(cfg.slug, cfg.namespace, storeName, cfg.targetSecret),
+			manifest: buildExternalSecretManifest(cfg, externalSecretName, storeName),
 		},
 	)
 	return docs
 }
 
-func buildExternalSecretManifest(name, namespace, storeName, targetSecret string) k8sExternalSecretManifest {
+func buildExternalSecretManifest(cfg resolvedK8sConfig, name, storeName string) k8sExternalSecretManifest {
 	return k8sExternalSecretManifest{
 		APIVersion: k8sAPIVersionESO,
 		Kind:       "ExternalSecret",
 		Metadata: k8sObjectMeta{
 			Name:      name,
-			Namespace: namespace,
+			Namespace: cfg.namespace,
 		},
 		Spec: k8sExternalSecretSpec{
-			RefreshInterval: "1m",
+			RefreshInterval: cfg.refreshInterval,
 			SecretStoreRef: k8sSecretStoreRef{
 				Name: storeName,
 				Kind: "SecretStore",
 			},
 			Target: k8sExternalSecretTarget{
-				Name:           targetSecret,
+				Name:           cfg.targetSecret,
 				CreationPolicy: "Owner",
 			},
 			DataFrom: []k8sExternalSecretDataFrom{
@@ -879,6 +965,7 @@ func init() {
 	k8sInitCmd.Flags().String("caller-sa", "", "ESO caller ServiceAccount name for eso-bridge allowedCallers (default: <slug>-eso-sa)")
 	k8sInitCmd.Flags().String("token-secret", "", "Operator-rotated ESO bridge token Secret name (default: <slug>-eso-bridge-token)")
 	k8sInitCmd.Flags().String("connection", "", "NexusConnection name for eso-bridge (default: <slug>-conn)")
+	k8sInitCmd.Flags().String("refresh-interval", "", "Sync refresh interval as a Go duration (default: 5m for operator [min 30s], 1m for ESO modes)")
 	k8sInitCmd.Flags().String("rollout-deployment", "", "Optional Deployment name to annotate on secret/config changes (operator mode only)")
 	k8sInitCmd.Flags().StringP("output-file", "o", "", "Write generated YAML to file instead of stdout")
 	k8sInitCmd.Flags().Bool("force", false, "Allow overwriting an existing --output-file target")
