@@ -126,6 +126,8 @@ var wifTrustPolicyGetCmd = &cobra.Command{
 const (
 	flagPermissionScope = "permission-scope"
 	flagEnvScope        = "env-scope"
+	flagJWKSURL         = "jwks-url"
+	flagStaticJWKSFile  = "static-jwks-file"
 )
 
 var wifTrustPolicyCreateCmd = &cobra.Command{
@@ -146,8 +148,8 @@ var wifTrustPolicyCreateCmd = &cobra.Command{
 		permScope, _ := cmd.Flags().GetString(flagPermissionScope)
 		envScope, _ := cmd.Flags().GetString(flagEnvScope)
 		description, _ := cmd.Flags().GetString("description")
-		jwksURL, _ := cmd.Flags().GetString("jwks-url")
-		staticJWKSFile, _ := cmd.Flags().GetString("static-jwks-file")
+		jwksURL, _ := cmd.Flags().GetString(flagJWKSURL)
+		staticJWKSFile, _ := cmd.Flags().GetString(flagStaticJWKSFile)
 		return RunTrustPolicyCreate(cmd.Context(), env, env.Client, TrustPolicyCreateOpts{
 			Target:           readTrustPolicyTarget(cmd, env),
 			Provider:         provider,
@@ -184,8 +186,8 @@ var wifTrustPolicyUpdateCmd = &cobra.Command{
 		permScope, _ := cmd.Flags().GetString(flagPermissionScope)
 		envScope, _ := cmd.Flags().GetString(flagEnvScope)
 		description, _ := cmd.Flags().GetString("description")
-		jwksURL, _ := cmd.Flags().GetString("jwks-url")
-		staticJWKSFile, _ := cmd.Flags().GetString("static-jwks-file")
+		jwksURL, _ := cmd.Flags().GetString(flagJWKSURL)
+		staticJWKSFile, _ := cmd.Flags().GetString(flagStaticJWKSFile)
 		clearJWKS, _ := cmd.Flags().GetBool("clear-jwks")
 		return RunTrustPolicyUpdate(cmd.Context(), env, env.Client, TrustPolicyUpdateOpts{
 			Target:           readTrustPolicyTarget(cmd, env),
@@ -518,14 +520,6 @@ func buildTrustPolicyUpdateRequest(opts TrustPolicyUpdateOpts) (api.TrustPolicyR
 	if opts.HasClaims && opts.ClearClaims {
 		return api.TrustPolicyRequest{}, clierror.ErrUsage("--claims and --clear-claims are mutually exclusive")
 	}
-	jwksURL := strings.TrimSpace(opts.JWKSURL)
-	staticJWKSFile := strings.TrimSpace(opts.StaticJWKSFile)
-	if opts.ClearJWKS && (jwksURL != "" || staticJWKSFile != "") {
-		return api.TrustPolicyRequest{}, clierror.ErrUsage("--clear-jwks cannot be combined with --jwks-url or --static-jwks-file")
-	}
-	if jwksURL != "" && staticJWKSFile != "" {
-		return api.TrustPolicyRequest{}, clierror.ErrUsage("--jwks-url and --static-jwks-file are mutually exclusive")
-	}
 	req := api.TrustPolicyRequest{
 		Provider:         strings.TrimSpace(opts.Provider),
 		IssuerURL:        strings.TrimSpace(opts.IssuerURL),
@@ -538,9 +532,6 @@ func buildTrustPolicyUpdateRequest(opts TrustPolicyUpdateOpts) (api.TrustPolicyR
 		if err := validateTrustPolicyProvider(req.Provider); err != nil {
 			return api.TrustPolicyRequest{}, err
 		}
-		if (jwksURL != "" || staticJWKSFile != "") && req.Provider != "kubernetes" {
-			return api.TrustPolicyRequest{}, clierror.ErrUsage("--jwks-url and --static-jwks-file are only supported for --provider kubernetes")
-		}
 	}
 	if err := validatePermissionScope(req.PermissionScope); err != nil {
 		return api.TrustPolicyRequest{}, err
@@ -548,19 +539,50 @@ func buildTrustPolicyUpdateRequest(opts TrustPolicyUpdateOpts) (api.TrustPolicyR
 	if err := validateEnvironmentScope(req.EnvironmentScope); err != nil {
 		return api.TrustPolicyRequest{}, err
 	}
-	if opts.ClearClaims {
-		empty := map[string]any{}
-		req.ClaimsConstraint = &empty
-	} else if opts.HasClaims {
-		claims, err := parseClaimConstraints(opts.Claims)
-		if err != nil {
-			return api.TrustPolicyRequest{}, err
-		}
-		req.ClaimsConstraint = &claims
+	if err := applyTrustPolicyUpdateClaims(&req, opts); err != nil {
+		return api.TrustPolicyRequest{}, err
 	}
 	if opts.HasDescription {
 		desc := opts.Description
 		req.Description = &desc
+	}
+	if err := applyTrustPolicyUpdateJWKS(&req, opts); err != nil {
+		return api.TrustPolicyRequest{}, err
+	}
+	if isTrustPolicyUpdateEmpty(req) {
+		return api.TrustPolicyRequest{}, clierror.ErrUsage("specify at least one field to update")
+	}
+	return req, nil
+}
+
+func applyTrustPolicyUpdateClaims(req *api.TrustPolicyRequest, opts TrustPolicyUpdateOpts) error {
+	if opts.ClearClaims {
+		empty := map[string]any{}
+		req.ClaimsConstraint = &empty
+		return nil
+	}
+	if !opts.HasClaims {
+		return nil
+	}
+	claims, err := parseClaimConstraints(opts.Claims)
+	if err != nil {
+		return err
+	}
+	req.ClaimsConstraint = &claims
+	return nil
+}
+
+func applyTrustPolicyUpdateJWKS(req *api.TrustPolicyRequest, opts TrustPolicyUpdateOpts) error {
+	jwksURL := strings.TrimSpace(opts.JWKSURL)
+	staticJWKSFile := strings.TrimSpace(opts.StaticJWKSFile)
+	if opts.ClearJWKS && (jwksURL != "" || staticJWKSFile != "") {
+		return clierror.ErrUsage("--clear-jwks cannot be combined with --jwks-url or --static-jwks-file")
+	}
+	if jwksURL != "" && staticJWKSFile != "" {
+		return clierror.ErrUsage("--jwks-url and --static-jwks-file are mutually exclusive")
+	}
+	if req.Provider != "" && (jwksURL != "" || staticJWKSFile != "") && req.Provider != "kubernetes" {
+		return clierror.ErrUsage("--jwks-url and --static-jwks-file are only supported for --provider kubernetes")
 	}
 	switch {
 	case opts.ClearJWKS:
@@ -570,7 +592,7 @@ func buildTrustPolicyUpdateRequest(opts TrustPolicyUpdateOpts) (api.TrustPolicyR
 		req.StaticJWKS = &nullRaw
 	case jwksURL != "":
 		if err := validateHTTPSURL(jwksURL, "--jwks-url"); err != nil {
-			return api.TrustPolicyRequest{}, err
+			return err
 		}
 		nullRaw := json.RawMessage("null")
 		req.JWKSURL = &jwksURL
@@ -578,19 +600,20 @@ func buildTrustPolicyUpdateRequest(opts TrustPolicyUpdateOpts) (api.TrustPolicyR
 	case staticJWKSFile != "":
 		raw, err := loadAndValidateStaticJWKS(staticJWKSFile, opts.Stdin)
 		if err != nil {
-			return api.TrustPolicyRequest{}, err
+			return err
 		}
 		empty := ""
 		req.JWKSURL = &empty
 		req.StaticJWKS = &raw
 	}
+	return nil
+}
+
+func isTrustPolicyUpdateEmpty(req api.TrustPolicyRequest) bool {
 	hasIdentityChange := req.Provider != "" || req.IssuerURL != "" || req.Audience != "" || req.Subject != ""
 	hasScopeChange := req.PermissionScope != "" || req.EnvironmentScope != "" || req.ClaimsConstraint != nil || req.Description != nil
 	hasJWKSChange := req.JWKSURL != nil || req.StaticJWKS != nil
-	if !hasIdentityChange && !hasScopeChange && !hasJWKSChange {
-		return api.TrustPolicyRequest{}, clierror.ErrUsage("specify at least one field to update")
-	}
-	return req, nil
+	return !hasIdentityChange && !hasScopeChange && !hasJWKSChange
 }
 
 func validateHTTPSURL(raw, flagName string) error {
@@ -792,8 +815,8 @@ func bindTrustPolicyWriteFlags(cmd *cobra.Command) {
 	cmd.Flags().String(flagPermissionScope, "", "WIF session permission scope: read or write (defaults to read for oidc)")
 	cmd.Flags().String(flagEnvScope, "", "Project-scope environment sensitivity bound: non_prod, prod, or all (defaults to non_prod for project-scope oidc)")
 	cmd.Flags().String("description", "", "Human-readable description")
-	cmd.Flags().String("jwks-url", "", "Custom HTTPS JWKS URL override (kubernetes provider only)")
-	cmd.Flags().String("static-jwks-file", "", "Path to static JWKS JSON file, or '-' for stdin (kubernetes provider only)")
+	cmd.Flags().String(flagJWKSURL, "", "Custom HTTPS JWKS URL override (kubernetes provider only)")
+	cmd.Flags().String(flagStaticJWKSFile, "", "Path to static JWKS JSON file, or '-' for stdin (kubernetes provider only)")
 }
 
 func init() {
