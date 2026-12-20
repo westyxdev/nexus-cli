@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -35,6 +36,7 @@ spec:
     wif:
       serviceAccountRef:
         name: payments-sa
+  refreshInterval: 5m
   targetSecret:
     name: payments-secrets
     type: Opaque
@@ -71,6 +73,7 @@ spec:
     apiKeySecretRef:
       name: payments-nexus-api-key
       key: api-key
+  refreshInterval: 5m
   targetSecret:
     name: payments-secrets
     type: Opaque
@@ -92,7 +95,7 @@ stringData:
 apiVersion: external-secrets.io/v1
 kind: SecretStore
 metadata:
-  name: payments-store
+  name: payments-webhook-store
   namespace: default
 spec:
   provider:
@@ -112,12 +115,12 @@ spec:
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
-  name: payments
+  name: payments-webhook
   namespace: default
 spec:
   refreshInterval: 1m
   secretStoreRef:
-    name: payments-store
+    name: payments-webhook-store
     kind: SecretStore
   target:
     name: payments-secrets
@@ -146,7 +149,7 @@ spec:
 apiVersion: external-secrets.io/v1
 kind: SecretStore
 metadata:
-  name: payments-store
+  name: payments-bridge-store
   namespace: apps
 spec:
   provider:
@@ -170,12 +173,12 @@ spec:
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
-  name: payments
+  name: payments-bridge
   namespace: apps
 spec:
   refreshInterval: 1m
   secretStoreRef:
-    name: payments-store
+    name: payments-bridge-store
     kind: SecretStore
   target:
     name: payments-secrets
@@ -198,7 +201,7 @@ func TestRunK8sInit_GoldenManifests(t *testing.T) {
 		name         string
 		opts         cmd.K8sInitOpts
 		wantYAML     string
-		wantErrHint  string
+		wantErrHints []string
 		wantNoHint   bool
 		forbiddenSub string
 	}{
@@ -212,8 +215,13 @@ func TestRunK8sInit_GoldenManifests(t *testing.T) {
 				TargetConfigMap:   "payments-config",
 				RolloutDeployment: "payments-api",
 			},
-			wantYAML:     goldenOperatorWIF,
-			wantErrHint:  "westyx wif trust-policy create --service payments --provider kubernetes",
+			wantYAML: goldenOperatorWIF,
+			wantErrHints: []string{
+				"kubectl -n prod create serviceaccount payments-sa",
+				"westyx wif trust-policy create --service payments --provider kubernetes",
+				"system:serviceaccount:prod:payments-sa",
+				"westyx service auth-migration start payments --target wif",
+			},
 			forbiddenSub: "includeConfigs",
 		},
 		{
@@ -242,14 +250,26 @@ func TestRunK8sInit_GoldenManifests(t *testing.T) {
 				Mode:      "eso-bridge",
 				Namespace: "apps",
 			},
-			wantYAML:     goldenESOBridgeWIF,
-			wantErrHint:  "system:serviceaccount:apps:payments-sa",
+			wantYAML: goldenESOBridgeWIF,
+			wantErrHints: []string{
+				"kubectl -n apps create serviceaccount payments-sa",
+				"kubectl -n apps create serviceaccount payments-eso-sa",
+				"--set mode=all --set esoBridge.enabled=true --set esoBridge.tlsSecretName=nexus-eso-bridge-tls",
+				"mode=eso-bridge",
+				"nexus-eso-bridge-ca",
+				"ca.crt",
+				"westyx wif trust-policy create --service payments --provider kubernetes",
+				"system:serviceaccount:apps:payments-sa",
+				"westyx service auth-migration start payments --target wif",
+				"--target-secret",
+			},
 			forbiddenSub: "ClusterSecretStore",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			var out, errOut bytes.Buffer
 			env := &cmd.Env{ProjectID: "proj-1", Out: &out, Err: &errOut}
 			fake := &fakeK8sServiceAPI{svc: backendSvc}
@@ -257,8 +277,17 @@ func TestRunK8sInit_GoldenManifests(t *testing.T) {
 			err := cmd.RunK8sInit(context.Background(), env, fake, tt.opts)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantYAML, out.String())
-			if tt.wantErrHint != "" {
-				assert.Contains(t, errOut.String(), tt.wantErrHint)
+			for _, wantHint := range tt.wantErrHints {
+				assert.Contains(t, errOut.String(), wantHint)
+			}
+			if strings.Contains(errOut.String(), "westyx wif trust-policy create") &&
+				strings.Contains(errOut.String(), "westyx service auth-migration start") {
+				assert.Less(
+					t,
+					strings.Index(errOut.String(), "westyx wif trust-policy create"),
+					strings.Index(errOut.String(), "westyx service auth-migration start"),
+					"trust policy hint must appear before auth-migration hint",
+				)
 			}
 			if tt.wantNoHint {
 				assert.Empty(t, errOut.String())
@@ -268,6 +297,72 @@ func TestRunK8sInit_GoldenManifests(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunK8sInit_RefreshIntervalAndHints(t *testing.T) {
+	t.Parallel()
+
+	t.Run("operator custom refresh-interval at 30s minimum", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		env := &cmd.Env{Out: &out, Err: &errOut}
+		err := cmd.RunK8sInit(context.Background(), env, nil, cmd.K8sInitOpts{
+			ServiceURL:      "https://payments.nexus.westyx.cloud",
+			Mode:            "operator",
+			Auth:            "api-key",
+			RefreshInterval: "30s",
+		})
+		require.NoError(t, err)
+		assert.Contains(t, out.String(), "  refreshInterval: 30s\n")
+	})
+
+	t.Run("eso-webhook custom refresh-interval below 30s allowed", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		env := &cmd.Env{Out: &out, Err: &errOut}
+		err := cmd.RunK8sInit(context.Background(), env, nil, cmd.K8sInitOpts{
+			ServiceURL:      "https://payments.nexus.westyx.cloud",
+			Mode:            "eso-webhook",
+			RefreshInterval: "15s",
+		})
+		require.NoError(t, err)
+		assert.Contains(t, out.String(), "  refreshInterval: 15s\n")
+	})
+
+	t.Run("eso-bridge custom refresh-interval and api-key hint excludes WIF steps", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		env := &cmd.Env{Out: &out, Err: &errOut}
+		err := cmd.RunK8sInit(context.Background(), env, nil, cmd.K8sInitOpts{
+			ServiceURL:      "https://payments.nexus.westyx.cloud",
+			Mode:            "eso-bridge",
+			Auth:            "api-key",
+			Namespace:       "apps",
+			RefreshInterval: "2m",
+		})
+		require.NoError(t, err)
+		assert.Contains(t, out.String(), "  refreshInterval: 2m\n")
+		assert.Contains(t, errOut.String(), "kubectl -n apps create serviceaccount payments-eso-sa")
+		assert.Contains(t, errOut.String(), "--set mode=all --set esoBridge.enabled=true --set esoBridge.tlsSecretName=nexus-eso-bridge-tls")
+		assert.Contains(t, errOut.String(), "mode=eso-bridge")
+		assert.Contains(t, errOut.String(), "nexus-eso-bridge-ca")
+		assert.Contains(t, errOut.String(), "ca.crt")
+		assert.Contains(t, errOut.String(), "--target-secret")
+		assert.NotContains(t, errOut.String(), "westyx wif trust-policy create")
+		assert.NotContains(t, errOut.String(), "auth-migration")
+	})
+
+	t.Run("quiet mode suppresses hints", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		env := &cmd.Env{Quiet: true, Out: &out, Err: &errOut}
+		err := cmd.RunK8sInit(context.Background(), env, nil, cmd.K8sInitOpts{
+			ServiceURL: "https://payments.nexus.westyx.cloud",
+			Mode:       "eso-bridge",
+		})
+		require.NoError(t, err)
+		assert.Empty(t, errOut.String())
+	})
 }
 
 func TestRunK8sInit_ValidationRejections(t *testing.T) {
@@ -333,6 +428,26 @@ func TestRunK8sInit_ValidationRejections(t *testing.T) {
 			name: "rollout-deployment rejected in eso-bridge mode",
 			svc:  validSvc,
 			opts: cmd.K8sInitOpts{ServiceURL: "https://payments.nexus.westyx.cloud", Mode: "eso-bridge", RolloutDeployment: "app"},
+		},
+		{
+			name: "invalid refresh-interval syntax rejected",
+			svc:  validSvc,
+			opts: cmd.K8sInitOpts{ServiceURL: "https://payments.nexus.westyx.cloud", Mode: "operator", RefreshInterval: "not-a-duration"},
+		},
+		{
+			name: "zero refresh-interval rejected",
+			svc:  validSvc,
+			opts: cmd.K8sInitOpts{ServiceURL: "https://payments.nexus.westyx.cloud", Mode: "eso-webhook", RefreshInterval: "0s"},
+		},
+		{
+			name: "negative refresh-interval rejected",
+			svc:  validSvc,
+			opts: cmd.K8sInitOpts{ServiceURL: "https://payments.nexus.westyx.cloud", Mode: "eso-bridge", RefreshInterval: "-1m"},
+		},
+		{
+			name: "operator refresh-interval below 30s rejected",
+			svc:  validSvc,
+			opts: cmd.K8sInitOpts{ServiceURL: "https://payments.nexus.westyx.cloud", Mode: "operator", RefreshInterval: "29s"},
 		},
 	}
 
