@@ -33,6 +33,8 @@ const (
 	k8sESOBridgeCAConfig              = "nexus-eso-bridge-ca"
 	k8sESOBridgeCAKey                 = "ca.crt"
 	k8sESOBridgeTLSSecret             = "nexus-eso-bridge-tls"
+	k8sHintHeader                     = "Hint: Prerequisites before applying these manifests:\n"
+	k8sHintCreateSAFormat             = "     kubectl -n %s create serviceaccount %s\n"
 	k8sDefaultOperatorRefreshInterval = "5m"
 	k8sDefaultESORefreshInterval      = "1m"
 	k8sMinOperatorRefreshInterval     = 30 * time.Second
@@ -365,60 +367,77 @@ func RunK8sInit(ctx context.Context, env *Env, svcAPI K8sServiceAPI, opts K8sIni
 func writeK8sInitHints(w io.Writer, cfg resolvedK8sConfig) {
 	serviceArg := defaultIfEmpty(cfg.serviceLabel, "<service-id-or-name>")
 
+	var steps []string
 	switch cfg.mode {
 	case k8sModeOperator:
 		if cfg.auth != k8sAuthWIF {
 			return
 		}
-		fmt.Fprintf(
-			w,
-			"Hint: Prerequisites before applying these manifests:\n"+
-				"  1. Ensure ServiceAccount %q exists in namespace %q:\n"+
-				"     kubectl -n %s create serviceaccount %s\n"+
-				"  2. Create the Kubernetes WIF trust policy FIRST (required before starting WIF migration):\n"+
-				"     westyx wif trust-policy create --service %s --provider kubernetes --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:%s:%s\n"+
-				"  3. If the service currently uses API keys, start WIF migration after the trust policy exists:\n"+
-				"     westyx service auth-migration start %s --target wif\n",
-			cfg.sa, cfg.namespace,
-			cfg.namespace, cfg.sa,
-			serviceArg, cfg.namespace, cfg.sa,
-			serviceArg,
-		)
+		steps = []string{
+			fmt.Sprintf("Ensure ServiceAccount %q exists in namespace %q:\n"+k8sHintCreateSAFormat,
+				cfg.sa, cfg.namespace, cfg.namespace, cfg.sa),
+			k8sWIFTrustPolicyHint(serviceArg, cfg.namespace, cfg.sa),
+			k8sWIFAuthMigrationHint(serviceArg),
+		}
 	case k8sModeESOBridge:
 		if cfg.auth == k8sAuthWIF {
-			fmt.Fprintf(
-				w,
-				"Hint: Prerequisites before applying these manifests:\n"+
-					"  1. Ensure both ServiceAccounts exist in namespace %q (WIF identity %q and ESO caller %q):\n"+
-					"     kubectl -n %s create serviceaccount %s\n"+
-					"     kubectl -n %s create serviceaccount %s\n"+
-					"  2. Enable the operator ESO bridge in Helm (--set mode=all --set esoBridge.enabled=true --set esoBridge.tlsSecretName=%s, or mode=eso-bridge for bridge-only), and publish the CA bundle in ConfigMap %q (key %q) in namespace %q.\n"+
-					"  3. Create the Kubernetes WIF trust policy FIRST (required before starting WIF migration):\n"+
-					"     westyx wif trust-policy create --service %s --provider kubernetes --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:%s:%s\n"+
-					"  4. If the service currently uses API keys, start WIF migration after the trust policy exists:\n"+
-					"     westyx service auth-migration start %s --target wif\n"+
-					"  5. If migrating from eso-webhook in the same namespace, pass a distinct --target-secret for side-by-side cutover or delete the old ExternalSecret first so creationPolicy: Owner does not conflict.\n",
-				cfg.namespace, cfg.sa, cfg.callerSA,
-				cfg.namespace, cfg.sa,
-				cfg.namespace, cfg.callerSA,
-				k8sESOBridgeTLSSecret, k8sESOBridgeCAConfig, k8sESOBridgeCAKey, cfg.namespace,
-				serviceArg, cfg.namespace, cfg.sa,
-				serviceArg,
-			)
-			return
+			steps = []string{
+				fmt.Sprintf(
+					"Ensure both ServiceAccounts exist in namespace %q (WIF identity %q and ESO caller %q):\n"+
+						k8sHintCreateSAFormat+
+						k8sHintCreateSAFormat,
+					cfg.namespace, cfg.sa, cfg.callerSA,
+					cfg.namespace, cfg.sa,
+					cfg.namespace, cfg.callerSA,
+				),
+				k8sESOBridgeHelmHint(cfg.namespace),
+				k8sWIFTrustPolicyHint(serviceArg, cfg.namespace, cfg.sa),
+				k8sWIFAuthMigrationHint(serviceArg),
+				k8sESOBridgeMigrationHint(),
+			}
+		} else {
+			steps = []string{
+				fmt.Sprintf("Ensure ESO caller ServiceAccount %q exists in namespace %q:\n"+k8sHintCreateSAFormat,
+					cfg.callerSA, cfg.namespace, cfg.namespace, cfg.callerSA),
+				k8sESOBridgeHelmHint(cfg.namespace),
+				k8sESOBridgeMigrationHint(),
+			}
 		}
-		fmt.Fprintf(
-			w,
-			"Hint: Prerequisites before applying these manifests:\n"+
-				"  1. Ensure ESO caller ServiceAccount %q exists in namespace %q:\n"+
-				"     kubectl -n %s create serviceaccount %s\n"+
-				"  2. Enable the operator ESO bridge in Helm (--set mode=all --set esoBridge.enabled=true --set esoBridge.tlsSecretName=%s, or mode=eso-bridge for bridge-only), and publish the CA bundle in ConfigMap %q (key %q) in namespace %q.\n"+
-				"  3. If migrating from eso-webhook in the same namespace, pass a distinct --target-secret for side-by-side cutover or delete the old ExternalSecret first so creationPolicy: Owner does not conflict.\n",
-			cfg.callerSA, cfg.namespace,
-			cfg.namespace, cfg.callerSA,
-			k8sESOBridgeTLSSecret, k8sESOBridgeCAConfig, k8sESOBridgeCAKey, cfg.namespace,
-		)
+	default:
+		return
 	}
+
+	fmt.Fprint(w, k8sHintHeader)
+	for i, step := range steps {
+		fmt.Fprintf(w, "  %d. %s", i+1, step)
+	}
+}
+
+func k8sESOBridgeHelmHint(namespace string) string {
+	return fmt.Sprintf(
+		"Enable the operator ESO bridge in Helm (--set mode=all --set esoBridge.enabled=true --set esoBridge.tlsSecretName=%s, or mode=eso-bridge for bridge-only), and publish the CA bundle in ConfigMap %q (key %q) in namespace %q.\n",
+		k8sESOBridgeTLSSecret, k8sESOBridgeCAConfig, k8sESOBridgeCAKey, namespace,
+	)
+}
+
+func k8sWIFTrustPolicyHint(serviceArg, namespace, sa string) string {
+	return fmt.Sprintf(
+		"Create the Kubernetes WIF trust policy FIRST (required before starting WIF migration):\n"+
+			"     westyx wif trust-policy create --service %s --provider kubernetes --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:%s:%s\n",
+		serviceArg, namespace, sa,
+	)
+}
+
+func k8sWIFAuthMigrationHint(serviceArg string) string {
+	return fmt.Sprintf(
+		"If the service currently uses API keys, start WIF migration after the trust policy exists:\n"+
+			"     westyx service auth-migration start %s --target wif\n",
+		serviceArg,
+	)
+}
+
+func k8sESOBridgeMigrationHint() string {
+	return "If migrating from eso-webhook in the same namespace, pass a distinct --target-secret for side-by-side cutover or delete the old ExternalSecret first so creationPolicy: Owner does not conflict.\n"
 }
 
 func resolveK8sConfig(ctx context.Context, env *Env, svcAPI K8sServiceAPI, opts K8sInitOpts) (resolvedK8sConfig, error) {
