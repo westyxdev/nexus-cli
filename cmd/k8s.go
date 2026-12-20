@@ -25,6 +25,7 @@ const (
 	k8sAuthWIF    = "wif"
 	k8sAuthAPIKey = "api-key"
 
+	k8sAPIVersionESO     = "external-secrets.io/v1"
 	k8sPlaceholderAPIKey = "<replace-with-wxs-read-only-key>"
 	k8sAPIKeyComment     = "# Replace the placeholder below with a Nexus backend API key (wxs_ prefix; env-scope read-only recommended). Never commit real keys to Git.\n"
 	k8sESOBridgeBaseURL  = "https://nexus-k8s-operator.nexus-system.svc:9443/v1/connections"
@@ -375,38 +376,15 @@ func resolveK8sConfig(ctx context.Context, env *Env, svcAPI K8sServiceAPI, opts 
 		return resolvedK8sConfig{}, clierror.ErrUsage("specify --service <id|name> or --service-url <https-url>")
 	}
 
-	mode := strings.TrimSpace(opts.Mode)
-	if mode == "" {
-		mode = k8sModeOperator
-	}
-	switch mode {
-	case k8sModeOperator, k8sModeESOWebhook, k8sModeESOBridge:
-	default:
-		return resolvedK8sConfig{}, clierror.ErrUsage(fmt.Sprintf("invalid --mode %q: must be one of operator, eso-webhook, eso-bridge", mode))
-	}
-
-	authMode := strings.TrimSpace(opts.Auth)
-	if authMode != "" && authMode != k8sAuthWIF && authMode != k8sAuthAPIKey {
-		return resolvedK8sConfig{}, clierror.ErrUsage(fmt.Sprintf("invalid --auth %q: must be wif or api-key", authMode))
-	}
-	if mode == k8sModeESOWebhook {
-		if authMode == k8sAuthWIF && !env.Quiet && env.Err != nil {
-			fmt.Fprintln(env.Err, "Note: --mode eso-webhook requires API key authentication; using --auth api-key.")
-		}
-		authMode = k8sAuthAPIKey
-	} else if authMode == "" {
-		authMode = k8sAuthWIF
+	mode, authMode, err := resolveK8sModeAndAuth(env, opts.Mode, opts.Auth)
+	if err != nil {
+		return resolvedK8sConfig{}, err
 	}
 
 	targetConfigMap := strings.TrimSpace(opts.TargetConfigMap)
 	rolloutDeployment := strings.TrimSpace(opts.RolloutDeployment)
-	if mode != k8sModeOperator {
-		if targetConfigMap != "" {
-			return resolvedK8sConfig{}, clierror.ErrUsage("--target-configmap is only supported with --mode operator")
-		}
-		if rolloutDeployment != "" {
-			return resolvedK8sConfig{}, clierror.ErrUsage("--rollout-deployment is only supported with --mode operator")
-		}
+	if err := validateOperatorOnlyFlags(mode, targetConfigMap, rolloutDeployment); err != nil {
+		return resolvedK8sConfig{}, err
 	}
 
 	endpoint, slug, serviceLabel, err := resolveK8sServiceEndpoint(ctx, env, svcAPI, service, opts.Env, serviceURL)
@@ -414,57 +392,87 @@ func resolveK8sConfig(ctx context.Context, env *Env, svcAPI K8sServiceAPI, opts 
 		return resolvedK8sConfig{}, err
 	}
 
-	namespace := strings.TrimSpace(opts.Namespace)
-	if namespace == "" {
-		namespace = "default"
-	}
-	if err := validateDNSLabel(namespace, "--namespace"); err != nil {
-		return resolvedK8sConfig{}, err
-	}
-
-	targetSecret := defaultIfEmpty(strings.TrimSpace(opts.TargetSecret), slug+"-secrets")
-	sa := defaultIfEmpty(strings.TrimSpace(opts.SA), slug+"-sa")
-	callerSA := defaultIfEmpty(strings.TrimSpace(opts.CallerSA), slug+"-eso-sa")
-	tokenSecret := defaultIfEmpty(strings.TrimSpace(opts.TokenSecret), slug+"-eso-bridge-token")
-	connection := defaultIfEmpty(strings.TrimSpace(opts.Connection), slug+"-conn")
-
-	subdomainChecks := []struct {
-		val  string
-		flag string
-	}{
-		{targetSecret, "--target-secret"},
-		{sa, "--sa"},
-		{callerSA, "--caller-sa"},
-		{tokenSecret, "--token-secret"},
-		{connection, "--connection"},
-	}
-	if targetConfigMap != "" {
-		subdomainChecks = append(subdomainChecks, struct{ val, flag string }{targetConfigMap, "--target-configmap"})
-	}
-	if rolloutDeployment != "" {
-		subdomainChecks = append(subdomainChecks, struct{ val, flag string }{rolloutDeployment, "--rollout-deployment"})
-	}
-	for _, chk := range subdomainChecks {
-		if err := validateDNSSubdomain(chk.val, chk.flag); err != nil {
-			return resolvedK8sConfig{}, err
-		}
-	}
-
-	return resolvedK8sConfig{
+	cfg := resolvedK8sConfig{
 		serviceLabel:      serviceLabel,
 		endpoint:          endpoint,
 		slug:              slug,
 		mode:              mode,
 		auth:              authMode,
-		namespace:         namespace,
-		targetSecret:      targetSecret,
+		namespace:         defaultIfEmpty(strings.TrimSpace(opts.Namespace), "default"),
+		targetSecret:      defaultIfEmpty(strings.TrimSpace(opts.TargetSecret), slug+"-secrets"),
 		targetConfigMap:   targetConfigMap,
-		sa:                sa,
-		callerSA:          callerSA,
-		tokenSecret:       tokenSecret,
-		connection:        connection,
+		sa:                defaultIfEmpty(strings.TrimSpace(opts.SA), slug+"-sa"),
+		callerSA:          defaultIfEmpty(strings.TrimSpace(opts.CallerSA), slug+"-eso-sa"),
+		tokenSecret:       defaultIfEmpty(strings.TrimSpace(opts.TokenSecret), slug+"-eso-bridge-token"),
+		connection:        defaultIfEmpty(strings.TrimSpace(opts.Connection), slug+"-conn"),
 		rolloutDeployment: rolloutDeployment,
-	}, nil
+	}
+	if err := validateK8sResourceNames(cfg); err != nil {
+		return resolvedK8sConfig{}, err
+	}
+	return cfg, nil
+}
+
+func resolveK8sModeAndAuth(env *Env, rawMode, rawAuth string) (string, string, error) {
+	mode := defaultIfEmpty(strings.TrimSpace(rawMode), k8sModeOperator)
+	switch mode {
+	case k8sModeOperator, k8sModeESOWebhook, k8sModeESOBridge:
+	default:
+		return "", "", clierror.ErrUsage(fmt.Sprintf("invalid --mode %q: must be one of operator, eso-webhook, eso-bridge", mode))
+	}
+
+	authMode := strings.TrimSpace(rawAuth)
+	if authMode != "" && authMode != k8sAuthWIF && authMode != k8sAuthAPIKey {
+		return "", "", clierror.ErrUsage(fmt.Sprintf("invalid --auth %q: must be wif or api-key", authMode))
+	}
+	if mode == k8sModeESOWebhook {
+		if authMode == k8sAuthWIF && env != nil && !env.Quiet && env.Err != nil {
+			fmt.Fprintln(env.Err, "Note: --mode eso-webhook requires API key authentication; using --auth api-key.")
+		}
+		return mode, k8sAuthAPIKey, nil
+	}
+	return mode, defaultIfEmpty(authMode, k8sAuthWIF), nil
+}
+
+func validateOperatorOnlyFlags(mode, targetConfigMap, rolloutDeployment string) error {
+	if mode == k8sModeOperator {
+		return nil
+	}
+	if targetConfigMap != "" {
+		return clierror.ErrUsage("--target-configmap is only supported with --mode operator")
+	}
+	if rolloutDeployment != "" {
+		return clierror.ErrUsage("--rollout-deployment is only supported with --mode operator")
+	}
+	return nil
+}
+
+func validateK8sResourceNames(cfg resolvedK8sConfig) error {
+	if err := validateDNSLabel(cfg.namespace, "--namespace"); err != nil {
+		return err
+	}
+	subdomainChecks := []struct {
+		val  string
+		flag string
+	}{
+		{cfg.targetSecret, "--target-secret"},
+		{cfg.sa, "--sa"},
+		{cfg.callerSA, "--caller-sa"},
+		{cfg.tokenSecret, "--token-secret"},
+		{cfg.connection, "--connection"},
+	}
+	if cfg.targetConfigMap != "" {
+		subdomainChecks = append(subdomainChecks, struct{ val, flag string }{cfg.targetConfigMap, "--target-configmap"})
+	}
+	if cfg.rolloutDeployment != "" {
+		subdomainChecks = append(subdomainChecks, struct{ val, flag string }{cfg.rolloutDeployment, "--rollout-deployment"})
+	}
+	for _, chk := range subdomainChecks {
+		if err := validateDNSSubdomain(chk.val, chk.flag); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func resolveK8sServiceEndpoint(
@@ -568,19 +576,19 @@ func buildNexusAuthAndSecret(cfg resolvedK8sConfig) (k8sNexusAuth, *k8sYAMLDoc) 
 					Name:      secretName,
 					Namespace: cfg.namespace,
 					Labels: map[string]string{
-						"nexus.westyx.dev/type": "api-key",
+						"nexus.westyx.dev/type": k8sAuthAPIKey,
 					},
 				},
 				Type: "Opaque",
 				StringData: map[string]quotedString{
-					"api-key": quotedString(k8sPlaceholderAPIKey),
+					k8sAuthAPIKey: quotedString(k8sPlaceholderAPIKey),
 				},
 			},
 		}
 		return k8sNexusAuth{
 			APIKeySecretRef: &k8sSecretKeyRef{
 				Name: secretName,
-				Key:  "api-key",
+				Key:  k8sAuthAPIKey,
 			},
 		}, doc
 	}
@@ -658,7 +666,7 @@ func buildESOWebhookManifests(cfg resolvedK8sConfig) []k8sYAMLDoc {
 		},
 		{
 			manifest: k8sSecretStoreManifest{
-				APIVersion: "external-secrets.io/v1",
+				APIVersion: k8sAPIVersionESO,
 				Kind:       "SecretStore",
 				Metadata: k8sObjectMeta{
 					Name:      storeName,
@@ -726,7 +734,7 @@ func buildESOBridgeManifests(cfg resolvedK8sConfig) []k8sYAMLDoc {
 		},
 		k8sYAMLDoc{
 			manifest: k8sSecretStoreManifest{
-				APIVersion: "external-secrets.io/v1",
+				APIVersion: k8sAPIVersionESO,
 				Kind:       "SecretStore",
 				Metadata: k8sObjectMeta{
 					Name:      storeName,
@@ -769,7 +777,7 @@ func buildESOBridgeManifests(cfg resolvedK8sConfig) []k8sYAMLDoc {
 
 func buildExternalSecretManifest(name, namespace, storeName, targetSecret string) k8sExternalSecretManifest {
 	return k8sExternalSecretManifest{
-		APIVersion: "external-secrets.io/v1",
+		APIVersion: k8sAPIVersionESO,
 		Kind:       "ExternalSecret",
 		Metadata: k8sObjectMeta{
 			Name:      name,
