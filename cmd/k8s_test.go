@@ -1,0 +1,388 @@
+package cmd_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/westyxdev/nexus-cli/cmd"
+	"github.com/westyxdev/nexus-cli/internal/api"
+	"github.com/westyxdev/nexus-cli/internal/clierror"
+)
+
+type fakeK8sServiceAPI struct {
+	svc api.Service
+	err error
+}
+
+func (f *fakeK8sServiceAPI) GetService(_ context.Context, _, _, _ string) (api.Service, error) {
+	return f.svc, f.err
+}
+
+const goldenOperatorWIF = `apiVersion: nexus.westyx.dev/v1alpha1
+kind: NexusSecret
+metadata:
+  name: payments
+  namespace: prod
+spec:
+  endpoint: https://payments.nexus.westyx.cloud
+  auth:
+    wif:
+      serviceAccountRef:
+        name: payments-sa
+  targetSecret:
+    name: payments-secrets
+    type: Opaque
+    decodeBase64Files: true
+  targetConfigMap:
+    name: payments-config
+  rollout:
+    enabled: true
+    workloads:
+      - kind: Deployment
+        name: payments-api
+`
+
+const goldenOperatorAPIKey = `# Replace the placeholder below with a Nexus backend API key (wxs_ prefix; env-scope read-only recommended). Never commit real keys to Git.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: payments-nexus-api-key
+  namespace: default
+  labels:
+    nexus.westyx.dev/type: api-key
+type: Opaque
+stringData:
+  api-key: "<replace-with-wxs-read-only-key>"
+---
+apiVersion: nexus.westyx.dev/v1alpha1
+kind: NexusSecret
+metadata:
+  name: payments
+  namespace: default
+spec:
+  endpoint: https://payments.nexus.westyx.cloud
+  auth:
+    apiKeySecretRef:
+      name: payments-nexus-api-key
+      key: api-key
+  targetSecret:
+    name: payments-secrets
+    type: Opaque
+    decodeBase64Files: true
+`
+
+const goldenESOWebhook = `# Replace the placeholder below with a Nexus backend API key (wxs_ prefix; env-scope read-only recommended). Never commit real keys to Git.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: payments-nexus-webhook-key
+  namespace: default
+  labels:
+    external-secrets.io/type: webhook
+type: Opaque
+stringData:
+  apiKey: "<replace-with-wxs-read-only-key>"
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: payments-store
+  namespace: default
+spec:
+  provider:
+    webhook:
+      url: "https://payments.nexus.westyx.cloud/v1/sync?format=secrets_kv"
+      method: GET
+      result:
+        jsonPath: "$"
+      headers:
+        X-Nexus-API-Key: "{{ .auth.apiKey }}"
+      secrets:
+        - name: auth
+          secretRef:
+            name: payments-nexus-webhook-key
+            key: apiKey
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: payments
+  namespace: default
+spec:
+  refreshInterval: 1m
+  secretStoreRef:
+    name: payments-store
+    kind: SecretStore
+  target:
+    name: payments-secrets
+    creationPolicy: Owner
+  dataFrom:
+    - extract:
+        key: all
+`
+
+const goldenESOBridgeWIF = `apiVersion: nexus.westyx.dev/v1alpha1
+kind: NexusConnection
+metadata:
+  name: payments-conn
+  namespace: apps
+spec:
+  endpoint: https://payments.nexus.westyx.cloud
+  auth:
+    wif:
+      serviceAccountRef:
+        name: payments-sa
+  esoBridge:
+    allowedCallers:
+      - serviceAccountName: payments-eso-sa
+        tokenSecretName: payments-eso-bridge-token
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: payments-store
+  namespace: apps
+spec:
+  provider:
+    webhook:
+      url: "https://nexus-k8s-operator.nexus-system.svc:9443/v1/connections/payments-conn/secrets"
+      method: GET
+      result:
+        jsonPath: "$"
+      caProvider:
+        type: ConfigMap
+        name: nexus-eso-bridge-ca
+        key: ca.crt
+      headers:
+        Authorization: "Bearer {{ .auth.token }}"
+      secrets:
+        - name: auth
+          secretRef:
+            name: payments-eso-bridge-token
+            key: token
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: payments
+  namespace: apps
+spec:
+  refreshInterval: 1m
+  secretStoreRef:
+    name: payments-store
+    kind: SecretStore
+  target:
+    name: payments-secrets
+    creationPolicy: Owner
+  dataFrom:
+    - extract:
+        key: all
+`
+
+func TestRunK8sInit_GoldenManifests(t *testing.T) {
+	backendSvc := api.Service{
+		ID:       "svc-1",
+		Name:     "payments",
+		Slug:     "payments",
+		Kind:     "backend",
+		Endpoint: "https://payments.nexus.westyx.cloud/",
+	}
+
+	tests := []struct {
+		name         string
+		opts         cmd.K8sInitOpts
+		wantYAML     string
+		wantErrHint  string
+		wantNoHint   bool
+		forbiddenSub string
+	}{
+		{
+			name: "operator wif with configmap and rollout",
+			opts: cmd.K8sInitOpts{
+				Service:           "payments",
+				Mode:              "operator",
+				Auth:              "wif",
+				Namespace:         "prod",
+				TargetConfigMap:   "payments-config",
+				RolloutDeployment: "payments-api",
+			},
+			wantYAML:     goldenOperatorWIF,
+			wantErrHint:  "westyx wif trust-policy create --service payments --provider kubernetes",
+			forbiddenSub: "includeConfigs",
+		},
+		{
+			name: "operator api-key with service-url",
+			opts: cmd.K8sInitOpts{
+				ServiceURL: "https://payments.nexus.westyx.cloud/",
+				Mode:       "operator",
+				Auth:       "api-key",
+			},
+			wantYAML:   goldenOperatorAPIKey,
+			wantNoHint: true,
+		},
+		{
+			name: "eso-webhook auto-forces api-key and trims trailing slash",
+			opts: cmd.K8sInitOpts{
+				Service: "payments",
+				Mode:    "eso-webhook",
+			},
+			wantYAML:   goldenESOWebhook,
+			wantNoHint: true,
+		},
+		{
+			name: "eso-bridge wif uses namespaced SecretStore and caProvider",
+			opts: cmd.K8sInitOpts{
+				Service:   "payments",
+				Mode:      "eso-bridge",
+				Namespace: "apps",
+			},
+			wantYAML:     goldenESOBridgeWIF,
+			wantErrHint:  "system:serviceaccount:apps:payments-sa",
+			forbiddenSub: "ClusterSecretStore",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			env := &cmd.Env{ProjectID: "proj-1", Out: &out, Err: &errOut}
+			fake := &fakeK8sServiceAPI{svc: backendSvc}
+
+			err := cmd.RunK8sInit(context.Background(), env, fake, tt.opts)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantYAML, out.String())
+			if tt.wantErrHint != "" {
+				assert.Contains(t, errOut.String(), tt.wantErrHint)
+			}
+			if tt.wantNoHint {
+				assert.Empty(t, errOut.String())
+			}
+			if tt.forbiddenSub != "" {
+				assert.NotContains(t, out.String(), tt.forbiddenSub)
+			}
+		})
+	}
+}
+
+func TestRunK8sInit_ValidationRejections(t *testing.T) {
+	validSvc := api.Service{
+		ID:       "svc-1",
+		Name:     "payments",
+		Slug:     "payments",
+		Kind:     "backend",
+		Endpoint: "https://payments.nexus.westyx.cloud",
+	}
+
+	tests := []struct {
+		name string
+		svc  api.Service
+		opts cmd.K8sInitOpts
+	}{
+		{
+			name: "neither service nor service-url",
+			svc:  validSvc,
+			opts: cmd.K8sInitOpts{Mode: "operator"},
+		},
+		{
+			name: "both service and service-url",
+			svc:  validSvc,
+			opts: cmd.K8sInitOpts{Service: "payments", ServiceURL: "https://payments.nexus.westyx.cloud"},
+		},
+		{
+			name: "non-backend service rejected",
+			svc:  api.Service{ID: "svc-2", Name: "web", Kind: "frontend", Endpoint: "https://web.nexus.westyx.cloud"},
+			opts: cmd.K8sInitOpts{Service: "web"},
+		},
+		{
+			name: "umbrella service rejected",
+			svc:  api.Service{ID: "svc-3", Name: "shared", Kind: "backend", IsUmbrella: true, Endpoint: "https://shared.nexus.westyx.cloud"},
+			opts: cmd.K8sInitOpts{Service: "shared"},
+		},
+		{
+			name: "empty service endpoint rejected",
+			svc:  api.Service{ID: "svc-4", Name: "noep", Kind: "backend", Endpoint: ""},
+			opts: cmd.K8sInitOpts{Service: "noep"},
+		},
+		{
+			name: "non-https service-url rejected",
+			svc:  validSvc,
+			opts: cmd.K8sInitOpts{ServiceURL: "http://payments.nexus.westyx.cloud"},
+		},
+		{
+			name: "invalid namespace DNS label rejected",
+			svc:  validSvc,
+			opts: cmd.K8sInitOpts{ServiceURL: "https://payments.nexus.westyx.cloud", Namespace: "Prod_NS"},
+		},
+		{
+			name: "invalid target-secret DNS subdomain rejected",
+			svc:  validSvc,
+			opts: cmd.K8sInitOpts{ServiceURL: "https://payments.nexus.westyx.cloud", TargetSecret: "BAD_SECRET"},
+		},
+		{
+			name: "target-configmap rejected in eso-webhook mode",
+			svc:  validSvc,
+			opts: cmd.K8sInitOpts{ServiceURL: "https://payments.nexus.westyx.cloud", Mode: "eso-webhook", TargetConfigMap: "cfg"},
+		},
+		{
+			name: "rollout-deployment rejected in eso-bridge mode",
+			svc:  validSvc,
+			opts: cmd.K8sInitOpts{ServiceURL: "https://payments.nexus.westyx.cloud", Mode: "eso-bridge", RolloutDeployment: "app"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			env := &cmd.Env{ProjectID: "proj-1", Out: &out, Err: &errOut}
+			fake := &fakeK8sServiceAPI{svc: tt.svc}
+
+			err := cmd.RunK8sInit(context.Background(), env, fake, tt.opts)
+			var cliErr *clierror.CLIError
+			require.True(t, errors.As(err, &cliErr), "expected CLIError, got: %v", err)
+			assert.Equal(t, 2, cliErr.Code)
+		})
+	}
+}
+
+func TestRunK8sInit_OutputFileExclusiveAndForce(t *testing.T) {
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "manifests.yaml")
+
+	var out, errOut bytes.Buffer
+	env := &cmd.Env{Out: &out, Err: &errOut}
+	opts := cmd.K8sInitOpts{
+		ServiceURL: "https://payments.nexus.westyx.cloud",
+		Mode:       "operator",
+		Auth:       "api-key",
+		OutputFile: outPath,
+	}
+
+	require.NoError(t, cmd.RunK8sInit(context.Background(), env, nil, opts))
+	info, err := os.Stat(outPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	content, err := os.ReadFile(outPath)
+	require.NoError(t, err)
+	assert.Equal(t, goldenOperatorAPIKey, string(content))
+
+	// Second write without --force must fail via O_EXCL.
+	err = cmd.RunK8sInit(context.Background(), env, nil, opts)
+	var cliErr *clierror.CLIError
+	require.True(t, errors.As(err, &cliErr), "expected ErrUsage on existing file, got: %v", err)
+	assert.Equal(t, 2, cliErr.Code)
+
+	// With --force, overwrite succeeds.
+	opts.Force = true
+	opts.Mode = "eso-webhook"
+	require.NoError(t, cmd.RunK8sInit(context.Background(), env, nil, opts))
+	overwritten, err := os.ReadFile(outPath)
+	require.NoError(t, err)
+	assert.Equal(t, goldenESOWebhook, string(overwritten))
+}

@@ -239,3 +239,34 @@ func TestAuthMigrationFinalize_FlagsAnd412MissingAPIKey(t *testing.T) {
 		t.Fatalf("expected ErrMissingActiveAPIKey on 412, got %v", err)
 	}
 }
+
+func TestTrustPolicy_JWKSErrorMapping(t *testing.T) {
+	codes := []struct {
+		code string
+		want string
+	}{
+		{"invalid_jwks_provider", "--provider kubernetes"},
+		{"jwks_mutually_exclusive", "mutually exclusive"},
+		{"invalid_jwks_url", "valid HTTPS URL"},
+		{"invalid_static_jwks", "1-10 public RSA keys"},
+	}
+
+	for _, tc := range codes {
+		t.Run(tc.code, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{"error": tc.code}) //nolint:errcheck
+			}))
+			defer srv.Close()
+
+			c := api.NewClient(srv.URL, srv.Client())
+			_, err := c.CreateTrustPolicy(context.Background(), api.TrustPolicyScopeService, "svc-1", api.TrustPolicyRequest{
+				Provider: "kubernetes",
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), tc.code) {
+				t.Fatalf("expected error containing %q and %q, got: %v", tc.want, tc.code, err)
+			}
+		})
+	}
+}

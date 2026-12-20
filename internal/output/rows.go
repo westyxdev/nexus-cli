@@ -304,6 +304,7 @@ func (r TrustPolicyRow) Cells(_ bool) []string {
 		sanitizeTableCell(r.Subject),
 		sanitizeTableCell(r.IssuerURL),
 		sanitizeTableCell(r.Audience),
+		sanitizeTableCell(r.JWKSMode()),
 		sanitizeTableCell(r.Description),
 	}
 }
