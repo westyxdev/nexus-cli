@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -67,13 +69,26 @@ func (f *fakeWIFAPI) CreateTrustPolicy(_ context.Context, scope api.TrustPolicyS
 		if req.Description != nil {
 			out.Description = *req.Description
 		}
+		if req.JWKSURL != nil {
+			out.JWKSURL = *req.JWKSURL
+		}
+		if req.StaticJWKS != nil {
+			out.StaticJWKS = *req.StaticJWKS
+		}
 	}
 	return out, nil
 }
 
 func (f *fakeWIFAPI) UpdateTrustPolicy(_ context.Context, _ api.TrustPolicyScope, _, policyID string, req api.TrustPolicyRequest) (api.TrustPolicy, error) {
 	f.updateReq = req
-	return api.TrustPolicy{ID: policyID, Scope: "service", Provider: "gcp", Subject: req.Subject}, nil
+	out := api.TrustPolicy{ID: policyID, Scope: "service", Provider: "kubernetes", Subject: req.Subject}
+	if req.JWKSURL != nil {
+		out.JWKSURL = *req.JWKSURL
+	}
+	if req.StaticJWKS != nil {
+		out.StaticJWKS = *req.StaticJWKS
+	}
+	return out, nil
 }
 
 func (f *fakeWIFAPI) DeleteTrustPolicy(_ context.Context, _ api.TrustPolicyScope, _, policyID string) error {
@@ -382,5 +397,326 @@ func TestTrustPolicyUpdate_ClearClaimsAndEmptyRejection(t *testing.T) {
 	}
 	if fake.updateReq.Description == nil || *fake.updateReq.Description != "" {
 		t.Errorf("expected empty description pointer, got: %+v", fake.updateReq.Description)
+	}
+}
+
+const samplePublicJWKS = `{"keys":[{"kty":"RSA","kid":"key-1","use":"sig","alg":"RS256","n":"abc","e":"AQAB"}]}`
+
+func TestTrustPolicyCreate_JWKSURLAndStaticJWKS(t *testing.T) {
+	t.Run("create with jwks-url", func(t *testing.T) {
+		fake := &fakeWIFAPI{svc: api.Service{ID: "svc-k8s", Name: "api"}}
+		var out bytes.Buffer
+		env := &cmd.Env{ProjectID: "proj-1", Format: "table", Out: &out}
+
+		err := cmd.RunTrustPolicyCreate(context.Background(), env, fake, cmd.TrustPolicyCreateOpts{
+			Target:    cmd.TrustPolicyTarget{Service: "api"},
+			Provider:  "kubernetes",
+			IssuerURL: "https://kubernetes.default.svc.cluster.local",
+			Audience:  "westyx-nexus",
+			Subject:   "system:serviceaccount:default:api-sa",
+			JWKSURL:   "https://jwks.internal.example.com/openid/v1/jwks",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if fake.createReq.JWKSURL == nil || *fake.createReq.JWKSURL != "https://jwks.internal.example.com/openid/v1/jwks" {
+			t.Fatalf("unexpected JWKSURL: %+v", fake.createReq.JWKSURL)
+		}
+		if fake.createReq.StaticJWKS != nil {
+			t.Fatalf("expected StaticJWKS nil, got: %+v", fake.createReq.StaticJWKS)
+		}
+		if !strings.Contains(out.String(), "JWKSMode:  jwks_url") {
+			t.Errorf("expected JWKSMode jwks_url in output:\n%s", out.String())
+		}
+	})
+
+	t.Run("create with static-jwks-file from disk", func(t *testing.T) {
+		dir := t.TempDir()
+		jwksPath := filepath.Join(dir, "jwks.json")
+		if err := os.WriteFile(jwksPath, []byte("  \n"+samplePublicJWKS+"\n  "), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+
+		fake := &fakeWIFAPI{svc: api.Service{ID: "svc-k8s", Name: "api"}}
+		var out bytes.Buffer
+		env := &cmd.Env{ProjectID: "proj-1", Format: "table", Out: &out}
+
+		err := cmd.RunTrustPolicyCreate(context.Background(), env, fake, cmd.TrustPolicyCreateOpts{
+			Target:         cmd.TrustPolicyTarget{Service: "api"},
+			Provider:       "kubernetes",
+			IssuerURL:      "https://kubernetes.default.svc.cluster.local",
+			Audience:       "westyx-nexus",
+			Subject:        "system:serviceaccount:default:api-sa",
+			StaticJWKSFile: jwksPath,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if fake.createReq.StaticJWKS == nil || string(*fake.createReq.StaticJWKS) != samplePublicJWKS {
+			t.Fatalf("expected compacted StaticJWKS, got: %+v", fake.createReq.StaticJWKS)
+		}
+		if !strings.Contains(out.String(), "JWKSMode:  static_jwks") {
+			t.Errorf("expected JWKSMode static_jwks in output:\n%s", out.String())
+		}
+	})
+
+	t.Run("create with static-jwks-file from stdin", func(t *testing.T) {
+		fake := &fakeWIFAPI{svc: api.Service{ID: "svc-k8s", Name: "api"}}
+		var out bytes.Buffer
+		env := &cmd.Env{ProjectID: "proj-1", Format: "table", Out: &out}
+
+		err := cmd.RunTrustPolicyCreate(context.Background(), env, fake, cmd.TrustPolicyCreateOpts{
+			Target:         cmd.TrustPolicyTarget{Service: "api"},
+			Provider:       "kubernetes",
+			IssuerURL:      "https://kubernetes.default.svc.cluster.local",
+			Audience:       "westyx-nexus",
+			Subject:        "system:serviceaccount:default:api-sa",
+			StaticJWKSFile: "-",
+			Stdin:          strings.NewReader(samplePublicJWKS),
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if fake.createReq.StaticJWKS == nil || string(*fake.createReq.StaticJWKS) != samplePublicJWKS {
+			t.Fatalf("expected compacted StaticJWKS from stdin, got: %+v", fake.createReq.StaticJWKS)
+		}
+	})
+}
+
+func TestTrustPolicyUpdate_JWKSModeSwitchAndClear(t *testing.T) {
+	t.Run("update with jwks-url clears static_jwks to null", func(t *testing.T) {
+		fake := &fakeWIFAPI{svc: api.Service{ID: "svc-k8s", Name: "api"}}
+		var out bytes.Buffer
+		env := &cmd.Env{ProjectID: "proj-1", Format: "table", Out: &out}
+
+		err := cmd.RunTrustPolicyUpdate(context.Background(), env, fake, cmd.TrustPolicyUpdateOpts{
+			Target:   cmd.TrustPolicyTarget{Service: "api"},
+			PolicyID: "tp-1",
+			JWKSURL:  "https://jwks.example.com/keys",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		raw, err := json.Marshal(fake.updateReq)
+		if err != nil {
+			t.Fatalf("marshal updateReq: %v", err)
+		}
+		if !strings.Contains(string(raw), `"jwks_url":"https://jwks.example.com/keys"`) ||
+			!strings.Contains(string(raw), `"static_jwks":null`) {
+			t.Fatalf("expected mode-switch payload, got: %s", string(raw))
+		}
+		if !strings.Contains(out.String(), "JWKSMode:  jwks_url") {
+			t.Errorf("expected JWKSMode jwks_url in output:\n%s", out.String())
+		}
+	})
+
+	t.Run("update with static-jwks-file clears jwks_url to empty string", func(t *testing.T) {
+		fake := &fakeWIFAPI{svc: api.Service{ID: "svc-k8s", Name: "api"}}
+		var out bytes.Buffer
+		env := &cmd.Env{ProjectID: "proj-1", Format: "table", Out: &out}
+
+		err := cmd.RunTrustPolicyUpdate(context.Background(), env, fake, cmd.TrustPolicyUpdateOpts{
+			Target:         cmd.TrustPolicyTarget{Service: "api"},
+			PolicyID:       "tp-1",
+			StaticJWKSFile: "-",
+			Stdin:          strings.NewReader(samplePublicJWKS),
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		raw, err := json.Marshal(fake.updateReq)
+		if err != nil {
+			t.Fatalf("marshal updateReq: %v", err)
+		}
+		if !strings.Contains(string(raw), `"jwks_url":""`) ||
+			!strings.Contains(string(raw), `"static_jwks":{`) {
+			t.Fatalf("expected mode-switch payload, got: %s", string(raw))
+		}
+		if !strings.Contains(out.String(), "JWKSMode:  static_jwks") {
+			t.Errorf("expected JWKSMode static_jwks in output:\n%s", out.String())
+		}
+	})
+
+	t.Run("standalone clear-jwks succeeds and clears both fields", func(t *testing.T) {
+		fake := &fakeWIFAPI{svc: api.Service{ID: "svc-k8s", Name: "api"}}
+		var out bytes.Buffer
+		env := &cmd.Env{ProjectID: "proj-1", Format: "table", Out: &out}
+
+		err := cmd.RunTrustPolicyUpdate(context.Background(), env, fake, cmd.TrustPolicyUpdateOpts{
+			Target:    cmd.TrustPolicyTarget{Service: "api"},
+			PolicyID:  "tp-1",
+			ClearJWKS: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		raw, err := json.Marshal(fake.updateReq)
+		if err != nil {
+			t.Fatalf("marshal updateReq: %v", err)
+		}
+		if !strings.Contains(string(raw), `"jwks_url":""`) ||
+			!strings.Contains(string(raw), `"static_jwks":null`) {
+			t.Fatalf("expected clear-jwks payload, got: %s", string(raw))
+		}
+		if !strings.Contains(out.String(), "JWKSMode:  oidc_discovery") {
+			t.Errorf("expected JWKSMode oidc_discovery in output:\n%s", out.String())
+		}
+	})
+}
+
+func TestTrustPolicy_JWKSValidationRejections(t *testing.T) {
+	fake := &fakeWIFAPI{svc: api.Service{ID: "svc-k8s", Name: "api"}}
+	env := &cmd.Env{ProjectID: "proj-1", Format: "table", Out: &bytes.Buffer{}}
+
+	oversizedModulus := strings.Repeat("a", 65*1024)
+	oversizedJWKS := `{"keys":[{"kty":"RSA","kid":"big","n":"` + oversizedModulus + `","e":"AQAB"}]}`
+
+	createCases := []struct {
+		name string
+		opts cmd.TrustPolicyCreateOpts
+	}{
+		{
+			name: "mutually exclusive jwks-url and static-jwks-file",
+			opts: cmd.TrustPolicyCreateOpts{
+				Target:         cmd.TrustPolicyTarget{Service: "api"},
+				Provider:       "kubernetes",
+				IssuerURL:      "https://issuer",
+				Audience:       "westyx-nexus",
+				Subject:        "sub",
+				JWKSURL:        "https://jwks.example.com",
+				StaticJWKSFile: "-",
+				Stdin:          strings.NewReader(samplePublicJWKS),
+			},
+		},
+		{
+			name: "non-kubernetes provider rejected on create",
+			opts: cmd.TrustPolicyCreateOpts{
+				Target:    cmd.TrustPolicyTarget{Service: "api"},
+				Provider:  "oidc",
+				IssuerURL: "https://issuer",
+				Audience:  "westyx-nexus",
+				Subject:   "sub",
+				JWKSURL:   "https://jwks.example.com",
+			},
+		},
+		{
+			name: "non-https jwks-url rejected",
+			opts: cmd.TrustPolicyCreateOpts{
+				Target:    cmd.TrustPolicyTarget{Service: "api"},
+				Provider:  "kubernetes",
+				IssuerURL: "https://issuer",
+				Audience:  "westyx-nexus",
+				Subject:   "sub",
+				JWKSURL:   "http://jwks.example.com",
+			},
+		},
+		{
+			name: "private key field in second keys entry rejected",
+			opts: cmd.TrustPolicyCreateOpts{
+				Target:         cmd.TrustPolicyTarget{Service: "api"},
+				Provider:       "kubernetes",
+				IssuerURL:      "https://issuer",
+				Audience:       "westyx-nexus",
+				Subject:        "sub",
+				StaticJWKSFile: "-",
+				Stdin:          strings.NewReader(`{"keys":[{"kty":"RSA","kid":"k1","n":"a","e":"AQAB"},{"kty":"RSA","kid":"k2","n":"b","e":"AQAB","d":"secret"}]}`),
+			},
+		},
+		{
+			name: "non-RSA kty rejected",
+			opts: cmd.TrustPolicyCreateOpts{
+				Target:         cmd.TrustPolicyTarget{Service: "api"},
+				Provider:       "kubernetes",
+				IssuerURL:      "https://issuer",
+				Audience:       "westyx-nexus",
+				Subject:        "sub",
+				StaticJWKSFile: "-",
+				Stdin:          strings.NewReader(`{"keys":[{"kty":"EC","kid":"k1"}]}`),
+			},
+		},
+		{
+			name: "missing kid rejected",
+			opts: cmd.TrustPolicyCreateOpts{
+				Target:         cmd.TrustPolicyTarget{Service: "api"},
+				Provider:       "kubernetes",
+				IssuerURL:      "https://issuer",
+				Audience:       "westyx-nexus",
+				Subject:        "sub",
+				StaticJWKSFile: "-",
+				Stdin:          strings.NewReader(`{"keys":[{"kty":"RSA","kid":"   "}]}`),
+			},
+		},
+		{
+			name: "compacted static jwks over 64 KiB rejected",
+			opts: cmd.TrustPolicyCreateOpts{
+				Target:         cmd.TrustPolicyTarget{Service: "api"},
+				Provider:       "kubernetes",
+				IssuerURL:      "https://issuer",
+				Audience:       "westyx-nexus",
+				Subject:        "sub",
+				StaticJWKSFile: "-",
+				Stdin:          strings.NewReader(oversizedJWKS),
+			},
+		},
+	}
+
+	for _, tc := range createCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := cmd.RunTrustPolicyCreate(context.Background(), env, fake, tc.opts)
+			var cliErr *clierror.CLIError
+			if !errors.As(err, &cliErr) || cliErr.Code != 2 {
+				t.Errorf("expected ErrUsage (code 2), got: %v", err)
+			}
+		})
+	}
+
+	t.Run("update clear-jwks combined with jwks-url rejected", func(t *testing.T) {
+		err := cmd.RunTrustPolicyUpdate(context.Background(), env, fake, cmd.TrustPolicyUpdateOpts{
+			Target:    cmd.TrustPolicyTarget{Service: "api"},
+			PolicyID:  "tp-1",
+			ClearJWKS: true,
+			JWKSURL:   "https://jwks.example.com",
+		})
+		var cliErr *clierror.CLIError
+		if !errors.As(err, &cliErr) || cliErr.Code != 2 {
+			t.Errorf("expected ErrUsage (code 2), got: %v", err)
+		}
+	})
+
+	t.Run("update non-kubernetes provider with jwks-url rejected", func(t *testing.T) {
+		err := cmd.RunTrustPolicyUpdate(context.Background(), env, fake, cmd.TrustPolicyUpdateOpts{
+			Target:   cmd.TrustPolicyTarget{Service: "api"},
+			PolicyID: "tp-1",
+			Provider: "gcp",
+			JWKSURL:  "https://jwks.example.com",
+		})
+		var cliErr *clierror.CLIError
+		if !errors.As(err, &cliErr) || cliErr.Code != 2 {
+			t.Errorf("expected ErrUsage (code 2), got: %v", err)
+		}
+	})
+}
+
+func TestTrustPolicyGet_DisplaysJWKSMode(t *testing.T) {
+	fake := &fakeWIFAPI{
+		svc: api.Service{ID: "svc-k8s", Name: "api"},
+		policy: api.TrustPolicy{
+			ID:         "tp-1",
+			Scope:      "service",
+			Provider:   "kubernetes",
+			Subject:    "system:serviceaccount:default:api-sa",
+			IssuerURL:  "https://kubernetes.default.svc.cluster.local",
+			Audience:   "westyx-nexus",
+			StaticJWKS: json.RawMessage(samplePublicJWKS),
+		},
+	}
+	var out bytes.Buffer
+	env := &cmd.Env{ProjectID: "proj-1", Format: "table", Out: &out}
+
+	if err := cmd.RunTrustPolicyGet(context.Background(), env, fake, cmd.TrustPolicyTarget{Service: "api"}, "tp-1"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(out.String(), "JWKS MODE") || !strings.Contains(out.String(), "static_jwks") {
+		t.Errorf("expected JWKS MODE static_jwks in table output:\n%s", out.String())
 	}
 }

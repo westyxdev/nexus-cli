@@ -206,6 +206,14 @@ func mapBadRequestReason(body []byte) string {
 		return "mobile services cannot use Workload Identity Federation (WIF) - use api_key auth mode (mobile_cannot_use_wif)"
 	case "mobile_cannot_use_sk_key":
 		return "mobile services cannot use backend (wxs_) API keys - use a public (wxp_) frontend key instead (mobile_cannot_use_sk_key)"
+	case "invalid_jwks_provider":
+		return "custom JWKS (--jwks-url / --static-jwks-file) is only supported for --provider kubernetes (invalid_jwks_provider)"
+	case "jwks_mutually_exclusive":
+		return "--jwks-url and --static-jwks-file are mutually exclusive; clear one before setting the other (jwks_mutually_exclusive)"
+	case "invalid_jwks_url":
+		return "invalid --jwks-url: must be a valid HTTPS URL pointing to a reachable JWKS endpoint (invalid_jwks_url)"
+	case "invalid_static_jwks":
+		return "invalid --static-jwks-file: must be a JSON JWKS document (<= 64 KiB) with 1-10 public RSA keys and non-empty kid values (invalid_static_jwks)"
 	default:
 		return ""
 	}

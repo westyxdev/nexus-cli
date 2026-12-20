@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,31 +25,53 @@ const (
 
 // TrustPolicy is a WIF trust policy returned by the admin trust-policies endpoints.
 type TrustPolicy struct {
-	ID               string         `json:"id"`
-	Scope            string         `json:"scope"`
-	ParentID         string         `json:"parent_id"`
-	Provider         string         `json:"provider"`
-	IssuerURL        string         `json:"issuer_url"`
-	Audience         string         `json:"audience"`
-	Subject          string         `json:"subject"`
-	ClaimsConstraint map[string]any `json:"claims_constraint,omitempty"`
-	PermissionScope  string         `json:"permission_scope,omitempty"`
-	EnvironmentScope string         `json:"environment_scope,omitempty"`
-	Description      string         `json:"description,omitempty"`
-	CreatedAt        string         `json:"created_at"`
-	UpdatedAt        string         `json:"updated_at"`
+	ID               string          `json:"id"`
+	Scope            string          `json:"scope"`
+	ParentID         string          `json:"parent_id"`
+	Provider         string          `json:"provider"`
+	IssuerURL        string          `json:"issuer_url"`
+	Audience         string          `json:"audience"`
+	Subject          string          `json:"subject"`
+	ClaimsConstraint map[string]any  `json:"claims_constraint,omitempty"`
+	PermissionScope  string          `json:"permission_scope,omitempty"`
+	EnvironmentScope string          `json:"environment_scope,omitempty"`
+	Description      string          `json:"description,omitempty"`
+	JWKSURL          string          `json:"jwks_url,omitempty"`
+	StaticJWKS       json.RawMessage `json:"static_jwks,omitempty"`
+	CreatedAt        string          `json:"created_at"`
+	UpdatedAt        string          `json:"updated_at"`
+}
+
+// HasStaticJWKS reports whether StaticJWKS contains a non-null JSON value.
+func (p TrustPolicy) HasStaticJWKS() bool {
+	trimmed := bytes.TrimSpace(p.StaticJWKS)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+// JWKSMode returns the effective JWKS verification mode for the trust policy.
+func (p TrustPolicy) JWKSMode() string {
+	switch {
+	case p.JWKSURL != "":
+		return "jwks_url"
+	case p.HasStaticJWKS():
+		return "static_jwks"
+	default:
+		return "oidc_discovery"
+	}
 }
 
 // TrustPolicyRequest is the payload for creating or patching a trust policy.
 type TrustPolicyRequest struct {
-	Provider         string          `json:"provider,omitempty"`
-	IssuerURL        string          `json:"issuer_url,omitempty"`
-	Audience         string          `json:"audience,omitempty"`
-	Subject          string          `json:"subject,omitempty"`
-	ClaimsConstraint *map[string]any `json:"claims_constraint,omitempty"`
-	PermissionScope  string          `json:"permission_scope,omitempty"`
-	EnvironmentScope string          `json:"environment_scope,omitempty"`
-	Description      *string         `json:"description,omitempty"`
+	Provider         string           `json:"provider,omitempty"`
+	IssuerURL        string           `json:"issuer_url,omitempty"`
+	Audience         string           `json:"audience,omitempty"`
+	Subject          string           `json:"subject,omitempty"`
+	ClaimsConstraint *map[string]any  `json:"claims_constraint,omitempty"`
+	PermissionScope  string           `json:"permission_scope,omitempty"`
+	EnvironmentScope string           `json:"environment_scope,omitempty"`
+	Description      *string          `json:"description,omitempty"`
+	JWKSURL          *string          `json:"jwks_url,omitempty"`
+	StaticJWKS       *json.RawMessage `json:"static_jwks,omitempty"`
 }
 
 // AuthMigrationFinalizeRequest carries optional flags for auth-migration complete and cancel.
