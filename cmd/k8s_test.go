@@ -218,7 +218,7 @@ func TestRunK8sInit_GoldenManifests(t *testing.T) {
 			wantYAML: goldenOperatorWIF,
 			wantErrHints: []string{
 				"kubectl -n prod create serviceaccount payments-sa",
-				"westyx wif trust-policy create --service payments --provider kubernetes",
+				"westyx wif trust-policy create --service payments --provider kubernetes --permission-scope read",
 				"system:serviceaccount:prod:payments-sa",
 				"westyx service auth-migration start payments --target wif",
 			},
@@ -258,7 +258,7 @@ func TestRunK8sInit_GoldenManifests(t *testing.T) {
 				"mode=eso-bridge",
 				"nexus-eso-bridge-ca",
 				"ca.crt",
-				"westyx wif trust-policy create --service payments --provider kubernetes",
+				"westyx wif trust-policy create --service payments --provider kubernetes --permission-scope read",
 				"system:serviceaccount:apps:payments-sa",
 				"westyx service auth-migration start payments --target wif",
 				"--target-secret",
@@ -363,6 +363,102 @@ func TestRunK8sInit_RefreshIntervalAndHints(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, errOut.String())
 	})
+}
+
+func TestRunK8sInit_WIFHintsEnvAndScope(t *testing.T) {
+	t.Parallel()
+
+	backendSvc := api.Service{
+		ID:       "svc-1",
+		Name:     "payments",
+		Slug:     "payments",
+		Kind:     "backend",
+		Endpoint: "https://payments.nexus.westyx.cloud",
+	}
+
+	tests := []struct {
+		name               string
+		opts               cmd.K8sInitOpts
+		wantTrustPolicyCmd string
+		wantMigrationCmd   string
+		wantNoEnvFlag      bool
+	}{
+		{
+			name: "operator wif without env omits --env and sets read scope",
+			opts: cmd.K8sInitOpts{
+				Service:   "payments",
+				Mode:      "operator",
+				Auth:      "wif",
+				Namespace: "prod",
+			},
+			wantTrustPolicyCmd: "westyx wif trust-policy create --service payments --provider kubernetes --permission-scope read --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:prod:payments-sa",
+			wantMigrationCmd:   "westyx service auth-migration start payments --target wif",
+			wantNoEnvFlag:      true,
+		},
+		{
+			name: "operator wif with env includes --env in both hints",
+			opts: cmd.K8sInitOpts{
+				Service:   "payments",
+				Env:       "staging",
+				Mode:      "operator",
+				Auth:      "wif",
+				Namespace: "staging",
+			},
+			wantTrustPolicyCmd: "westyx wif trust-policy create --service payments --env staging --provider kubernetes --permission-scope read --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:staging:payments-sa",
+			wantMigrationCmd:   "westyx service auth-migration start payments --env staging --target wif",
+		},
+		{
+			name: "eso-bridge wif without env omits --env and sets read scope",
+			opts: cmd.K8sInitOpts{
+				Service:   "payments",
+				Mode:      "eso-bridge",
+				Namespace: "apps",
+			},
+			wantTrustPolicyCmd: "westyx wif trust-policy create --service payments --provider kubernetes --permission-scope read --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:apps:payments-sa",
+			wantMigrationCmd:   "westyx service auth-migration start payments --target wif",
+			wantNoEnvFlag:      true,
+		},
+		{
+			name: "eso-bridge wif with env includes --env in both hints",
+			opts: cmd.K8sInitOpts{
+				Service:   "payments",
+				Env:       "production",
+				Mode:      "eso-bridge",
+				Namespace: "apps",
+			},
+			wantTrustPolicyCmd: "westyx wif trust-policy create --service payments --env production --provider kubernetes --permission-scope read --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:apps:payments-sa",
+			wantMigrationCmd:   "westyx service auth-migration start payments --env production --target wif",
+		},
+		{
+			name: "whitespace-only env is omitted",
+			opts: cmd.K8sInitOpts{
+				Service:   "payments",
+				Env:       "   ",
+				Mode:      "operator",
+				Namespace: "default",
+			},
+			wantTrustPolicyCmd: "westyx wif trust-policy create --service payments --provider kubernetes --permission-scope read --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:default:payments-sa",
+			wantMigrationCmd:   "westyx service auth-migration start payments --target wif",
+			wantNoEnvFlag:      true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var out, errOut bytes.Buffer
+			env := &cmd.Env{ProjectID: "proj-1", Out: &out, Err: &errOut}
+			fake := &fakeK8sServiceAPI{svc: backendSvc}
+
+			err := cmd.RunK8sInit(context.Background(), env, fake, tt.opts)
+			require.NoError(t, err)
+			assert.Contains(t, errOut.String(), tt.wantTrustPolicyCmd)
+			assert.Contains(t, errOut.String(), tt.wantMigrationCmd)
+			if tt.wantNoEnvFlag {
+				assert.NotContains(t, errOut.String(), " --env ")
+			}
+		})
+	}
 }
 
 func TestRunK8sInit_ValidationRejections(t *testing.T) {

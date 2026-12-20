@@ -318,6 +318,7 @@ func readK8sInitOpts(cmd *cobra.Command) K8sInitOpts {
 
 type resolvedK8sConfig struct {
 	serviceLabel      string
+	env               string
 	endpoint          string
 	slug              string
 	mode              string
@@ -374,10 +375,15 @@ func writeK8sInitHints(w io.Writer, cfg resolvedK8sConfig) {
 			return
 		}
 		steps = []string{
-			fmt.Sprintf("Ensure ServiceAccount %q exists in namespace %q:\n"+k8sHintCreateSAFormat,
-				cfg.sa, cfg.namespace, cfg.namespace, cfg.sa),
-			k8sWIFTrustPolicyHint(serviceArg, cfg.namespace, cfg.sa),
-			k8sWIFAuthMigrationHint(serviceArg),
+			fmt.Sprintf(
+				"Ensure ServiceAccount %q exists in namespace %q:\n"+k8sHintCreateSAFormat,
+				cfg.sa,
+				cfg.namespace,
+				cfg.namespace,
+				cfg.sa,
+			),
+			k8sWIFTrustPolicyHint(serviceArg, cfg.env, cfg.namespace, cfg.sa),
+			k8sWIFAuthMigrationHint(serviceArg, cfg.env),
 		}
 	case k8sModeESOBridge:
 		if cfg.auth == k8sAuthWIF {
@@ -391,8 +397,8 @@ func writeK8sInitHints(w io.Writer, cfg resolvedK8sConfig) {
 					cfg.namespace, cfg.callerSA,
 				),
 				k8sESOBridgeHelmHint(cfg.namespace),
-				k8sWIFTrustPolicyHint(serviceArg, cfg.namespace, cfg.sa),
-				k8sWIFAuthMigrationHint(serviceArg),
+				k8sWIFTrustPolicyHint(serviceArg, cfg.env, cfg.namespace, cfg.sa),
+				k8sWIFAuthMigrationHint(serviceArg, cfg.env),
 				k8sESOBridgeMigrationHint(),
 			}
 		} else {
@@ -420,19 +426,30 @@ func k8sESOBridgeHelmHint(namespace string) string {
 	)
 }
 
-func k8sWIFTrustPolicyHint(serviceArg, namespace, sa string) string {
+func k8sEnvFlagFragment(envName string) string {
+	if envName == "" {
+		return ""
+	}
+	return " --env " + envName
+}
+
+func k8sWIFTrustPolicyHint(serviceArg, envName, namespace, sa string) string {
 	return fmt.Sprintf(
 		"Create the Kubernetes WIF trust policy FIRST (required before starting WIF migration):\n"+
-			"     westyx wif trust-policy create --service %s --provider kubernetes --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:%s:%s\n",
-		serviceArg, namespace, sa,
+			"     westyx wif trust-policy create --service %s%s --provider kubernetes --permission-scope read --issuer <k8s-oidc-issuer-url> --audience westyx-nexus --subject system:serviceaccount:%s:%s\n",
+		serviceArg,
+		k8sEnvFlagFragment(envName),
+		namespace,
+		sa,
 	)
 }
 
-func k8sWIFAuthMigrationHint(serviceArg string) string {
+func k8sWIFAuthMigrationHint(serviceArg, envName string) string {
 	return fmt.Sprintf(
 		"If the service currently uses API keys, start WIF migration after the trust policy exists:\n"+
-			"     westyx service auth-migration start %s --target wif\n",
+			"     westyx service auth-migration start %s%s --target wif\n",
 		serviceArg,
+		k8sEnvFlagFragment(envName),
 	)
 }
 
@@ -466,13 +483,15 @@ func resolveK8sConfig(ctx context.Context, env *Env, svcAPI K8sServiceAPI, opts 
 		return resolvedK8sConfig{}, err
 	}
 
-	endpoint, slug, serviceLabel, err := resolveK8sServiceEndpoint(ctx, env, svcAPI, service, opts.Env, serviceURL)
+	envName := strings.TrimSpace(opts.Env)
+	endpoint, slug, serviceLabel, err := resolveK8sServiceEndpoint(ctx, env, svcAPI, service, envName, serviceURL)
 	if err != nil {
 		return resolvedK8sConfig{}, err
 	}
 
 	cfg := resolvedK8sConfig{
 		serviceLabel:      serviceLabel,
+		env:               envName,
 		endpoint:          endpoint,
 		slug:              slug,
 		mode:              mode,
