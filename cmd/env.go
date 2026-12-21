@@ -57,23 +57,33 @@ type Env struct {
 // resolveProfile resolves the explicit profile override in precedence order:
 // --profile flag > WESTYX_PROFILE env var > "" (meaning use active_profile).
 func resolveProfile(cmd *cobra.Command) (string, error) {
+	name, _, err := resolveProfileWithSource(cmd)
+	return name, err
+}
+
+// resolveProfileWithSource resolves the explicit profile override and returns
+// which tier provided it.
+func resolveProfileWithSource(cmd *cobra.Command) (string, environmentSource, error) {
 	var raw string
+	var source environmentSource
 	if cmd != nil {
 		if flagVal, _ := cmd.Flags().GetString("profile"); strings.TrimSpace(flagVal) != "" {
 			raw = strings.TrimSpace(flagVal)
+			source = envSourceFlag
 		}
 	}
 	if raw == "" {
 		if envVal := strings.TrimSpace(os.Getenv("WESTYX_PROFILE")); envVal != "" {
 			raw = envVal
+			source = envSourceEnvVar
 		}
 	}
 	if raw != "" {
 		if err := config.ValidateProfileName(raw); err != nil {
-			return "", clierror.ErrUsage(err.Error())
+			return "", envSourceNone, clierror.ErrUsage(err.Error())
 		}
 	}
-	return raw, nil
+	return raw, source, nil
 }
 
 // newEnv builds an Env from a cobra command, opening config exactly once.
@@ -214,18 +224,25 @@ func isUUID(s string) bool {
 // resolveEndpointOverride resolves the API endpoint override in precedence order:
 // --endpoint flag > WESTYX_ENDPOINT env var > persisted cfg.Endpoint > "" (default SaaS).
 func resolveEndpointOverride(cmd *cobra.Command, store *config.Store) string {
+	val, _ := resolveEndpointOverrideWithSource(cmd, store)
+	return val
+}
+
+// resolveEndpointOverrideWithSource resolves the API endpoint override and
+// reports which tier provided it.
+func resolveEndpointOverrideWithSource(cmd *cobra.Command, store *config.Store) (string, environmentSource) {
 	if cmd != nil {
 		if flagVal, _ := cmd.Flags().GetString("endpoint"); strings.TrimSpace(flagVal) != "" {
-			return strings.TrimSpace(flagVal)
+			return strings.TrimSpace(flagVal), envSourceFlag
 		}
 	}
 	if envVal := strings.TrimSpace(os.Getenv("WESTYX_ENDPOINT")); envVal != "" {
-		return envVal
+		return envVal, envSourceEnvVar
 	}
 	if store != nil {
 		if cfg, err := store.Load(); err == nil && strings.TrimSpace(cfg.Endpoint) != "" {
-			return strings.TrimSpace(cfg.Endpoint)
+			return strings.TrimSpace(cfg.Endpoint), envSourceGlobal
 		}
 	}
-	return ""
+	return "", envSourceNone
 }

@@ -27,6 +27,15 @@ type versionDiscovery struct {
 	OAuthClientID  string `json:"oauth_client_id"`
 }
 
+// ResolveAPIBase returns the normalized API base URL without making any network
+// calls. Used by offline inspection commands such as `westyx whoami`.
+func ResolveAPIBase(override string) string {
+	if trimmed := strings.TrimRight(strings.TrimSpace(override), "/"); trimmed != "" {
+		return trimmed
+	}
+	return defaultAPIBase
+}
+
 // Resolve returns the endpoint configuration. When override is non-empty, it
 // replaces APIBase and queries GET <APIBase>/v1/version to discover the
 // server's KeycloakIssuer and OAuthClientID (falling back to built-in defaults
@@ -34,12 +43,11 @@ type versionDiscovery struct {
 // and WESTYX_OAUTH_CLIENT_ID explicitly override the resolved OAuth settings.
 func Resolve(override string) (Config, error) {
 	cfg := Config{
-		APIBase:        defaultAPIBase,
+		APIBase:        ResolveAPIBase(override),
 		KeycloakIssuer: defaultKeycloakIssuer,
 		OAuthClientID:  defaultOAuthClientID,
 	}
-	if override != "" {
-		cfg.APIBase = strings.TrimRight(override, "/")
+	if strings.TrimSpace(override) != "" {
 		if strings.Contains(cfg.APIBase, ".westyx.cloud") {
 			cfg.KeycloakIssuer = devKeycloakIssuer
 		}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -510,21 +511,60 @@ func (t *refreshTransport) refresh(ctx context.Context, cfg *config.Config) (*co
 	return cfg, nil
 }
 
-// emailFromIDToken extracts the email claim from a JWT without verifying the
-// signature (the token was just issued by our trusted Keycloak).
-func emailFromIDToken(idToken string) string {
-	parts := strings.Split(idToken, ".")
+// JWTClaims holds non-sensitive identity and expiry metadata decoded from a JWT
+// payload for local display. Signatures are not verified and raw tokens are
+// never retained.
+type JWTClaims struct {
+	Email             string
+	PreferredUsername string
+	Subject           string
+	ExpiresAt         time.Time
+}
+
+// ParseJWTClaims decodes standard identity and expiry claims from a JWT payload
+// without verifying its signature. Returns ok=false if token is not a decodable JWT.
+func ParseJWTClaims(token string) (JWTClaims, bool) {
+	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return ""
+		return JWTClaims{}, false
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return ""
+		return JWTClaims{}, false
 	}
-	var claims struct {
-		Email string `json:"email"`
+	var raw struct {
+		Email             string          `json:"email"`
+		PreferredUsername string          `json:"preferred_username"`
+		Subject           string          `json:"sub"`
+		Exp               json.RawMessage `json:"exp"`
 	}
-	if err := json.Unmarshal(payload, &claims); err != nil {
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		return JWTClaims{}, false
+	}
+	return JWTClaims{
+		Email:             raw.Email,
+		PreferredUsername: raw.PreferredUsername,
+		Subject:           raw.Subject,
+		ExpiresAt:         parseJWTExp(raw.Exp),
+	}, true
+}
+
+func parseJWTExp(raw json.RawMessage) time.Time {
+	if len(raw) == 0 {
+		return time.Time{}
+	}
+	var exp float64
+	if err := json.Unmarshal(raw, &exp); err != nil || exp <= 0 || math.IsNaN(exp) || math.IsInf(exp, 0) || exp > math.MaxInt64/2 {
+		return time.Time{}
+	}
+	return time.Unix(int64(exp), 0).UTC()
+}
+
+// emailFromIDToken extracts the email claim from a JWT without verifying the
+// signature (the token was just issued by our trusted Keycloak).
+func emailFromIDToken(idToken string) string {
+	claims, ok := ParseJWTClaims(idToken)
+	if !ok {
 		return ""
 	}
 	return claims.Email
