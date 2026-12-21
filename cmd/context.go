@@ -11,48 +11,97 @@ import (
 	"github.com/westyxdev/nexus-cli/internal/projectconfig"
 )
 
+// resolvedContextValue pairs a resolved context value (and optional display
+// name from global config) with the tier that produced it.
+type resolvedContextValue struct {
+	Value  string
+	Name   string
+	Source environmentSource
+}
+
 // resolveContext returns the active tenant and project IDs by applying the
 // priority chain: flag → env var → .westyx/config workspace → global config.
 // When WESTYX_TOKEN is set, the global config layer is skipped.
 func resolveContext(cmd *cobra.Command, store *config.Store, cwd string) (tenantID, projectID string) {
-	tenantID, projectID = resolveTenantTier(cmd, store, cwd)
-	if v, _ := cmd.Flags().GetString("project"); v != "" {
-		return tenantID, v
-	}
-	if v := os.Getenv("WESTYX_PROJECT"); v != "" {
-		return tenantID, v
-	}
-	return tenantID, projectID
+	tenant, project := resolveContextWithSource(cmd, store, cwd)
+	return tenant.Value, project.Value
 }
 
-func resolveTenantTier(cmd *cobra.Command, store *config.Store, cwd string) (tenantID, projectID string) {
+// resolveContextWithSource returns the active tenant and project along with the
+// configuration tier that provided each value.
+func resolveContextWithSource(cmd *cobra.Command, store *config.Store, cwd string) (tenant, project resolvedContextValue) {
+	tenant, project = resolveTenantTierWithSource(cmd, store, cwd)
+	if cmd != nil {
+		if v, _ := cmd.Flags().GetString("project"); v != "" {
+			return tenant, resolvedContextValue{Value: v, Source: envSourceFlag}
+		}
+	}
+	if v := os.Getenv("WESTYX_PROJECT"); v != "" {
+		return tenant, resolvedContextValue{Value: v, Source: envSourceEnvVar}
+	}
+	return tenant, project
+}
+
+func resolveTenantTierWithSource(cmd *cobra.Command, store *config.Store, cwd string) (tenant, project resolvedContextValue) {
 	// 1. --tenant flag
-	if v, _ := cmd.Flags().GetString("tenant"); v != "" {
-		return v, ""
+	if cmd != nil {
+		if v, _ := cmd.Flags().GetString("tenant"); v != "" {
+			return resolvedContextValue{Value: v, Source: envSourceFlag}, resolvedContextValue{}
+		}
 	}
 	// 2. Env var
 	if v := os.Getenv("WESTYX_TENANT"); v != "" {
-		return v, ""
+		return resolvedContextValue{Value: v, Source: envSourceEnvVar}, resolvedContextValue{}
 	}
 	// 3. .westyx/config workspace block
-	if cwd != "" {
-		if cfg, err := projectconfig.Parse(workspaceConfigPath(cwd)); err == nil {
-			if cfg.Tenant != "" {
-				return cfg.Tenant, cfg.Project
-			}
-		}
+	if wsTenant, wsProject, ok := workspaceTenantTier(cwd); ok {
+		return wsTenant, wsProject
 	}
 	// 4. Global config (skipped when WESTYX_TOKEN is set)
 	if os.Getenv("WESTYX_TOKEN") != "" {
-		return "", ""
+		return resolvedContextValue{}, resolvedContextValue{}
 	}
-	if store != nil {
-		cfg, err := store.Load()
-		if err == nil {
-			return cfg.Context.Tenant.ID, cfg.Context.Project.ID
+	return globalTenantTier(store)
+}
+
+func workspaceTenantTier(cwd string) (tenant, project resolvedContextValue, ok bool) {
+	if cwd == "" {
+		return resolvedContextValue{}, resolvedContextValue{}, false
+	}
+	cfg, err := projectconfig.Parse(workspaceConfigPath(cwd))
+	if err != nil || cfg.Tenant == "" {
+		return resolvedContextValue{}, resolvedContextValue{}, false
+	}
+	tenant = resolvedContextValue{Value: cfg.Tenant, Source: envSourceWorkspace}
+	if cfg.Project != "" {
+		project = resolvedContextValue{Value: cfg.Project, Source: envSourceWorkspace}
+	}
+	return tenant, project, true
+}
+
+func globalTenantTier(store *config.Store) (tenant, project resolvedContextValue) {
+	if store == nil {
+		return resolvedContextValue{}, resolvedContextValue{}
+	}
+	cfg, err := store.Load()
+	if err != nil {
+		return resolvedContextValue{}, resolvedContextValue{}
+	}
+	if cfg.Context.Tenant.ID != "" {
+		tenant = resolvedContextValue{
+			Value:  cfg.Context.Tenant.ID,
+			Name:   cfg.Context.Tenant.Name,
+			Source: envSourceGlobal,
 		}
 	}
-	return "", ""
+	if cfg.Context.Project.ID != "" {
+		project = resolvedContextValue{
+			Value:  cfg.Context.Project.ID,
+			Name:   cfg.Context.Project.Name,
+			Source: envSourceGlobal,
+		}
+	}
+	return tenant, project
 }
 
 // environmentSource names which tier resolveEnvironment matched, so callers
@@ -76,8 +125,10 @@ const (
 // set, same reasoning as resolveContext: that tier is developer-machine
 // state, not appropriate for CI/CD.
 func resolveEnvironment(cmd *cobra.Command, store *config.Store, cwd string) (string, environmentSource) {
-	if v, _ := cmd.Flags().GetString("env"); v != "" {
-		return v, envSourceFlag
+	if cmd != nil {
+		if v, _ := cmd.Flags().GetString("env"); v != "" {
+			return v, envSourceFlag
+		}
 	}
 	if v := os.Getenv("WESTYX_ENV"); v != "" {
 		return v, envSourceEnvVar
