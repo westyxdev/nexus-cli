@@ -220,6 +220,31 @@ func TestRunServiceUmbrellaLink(t *testing.T) {
 		assert.Equal(t, "umb-2\n", out.String())
 	})
 
+	t.Run("links regular service directly to shared cross umbrella", func(t *testing.T) {
+		t.Parallel()
+		withMobile := append(append([]api.Service(nil), services...), api.Service{ID: "svc-mobile", Name: "ios-app", Kind: "mobile", Env: "prod"})
+		f := &fakeServiceUmbrellaAPI{services: withMobile}
+		var out bytes.Buffer
+		env := testEnv(&out)
+
+		require.NoError(t, RunServiceUmbrellaLink(context.Background(), env, f, "payments", "cross-flags", "prod"))
+		require.NoError(t, RunServiceUmbrellaLink(context.Background(), env, f, "ios-app", "cross-flags", "prod"))
+		require.Len(t, f.linkCalls, 2)
+		assert.Equal(t, "svc-1", f.linkCalls[0].svcID)
+		assert.Equal(t, "umb-2", f.linkCalls[0].umbID)
+		assert.Equal(t, "svc-mobile", f.linkCalls[1].svcID)
+		assert.Equal(t, "umb-2", f.linkCalls[1].umbID)
+		assert.Contains(t, out.String(), "✓ Linked service payments to umbrella cross-flags (shared).")
+		assert.Contains(t, out.String(), "✓ Linked service ios-app to umbrella cross-flags (shared).")
+	})
+
+	t.Run("help text documents direct shared cross umbrella linking", func(t *testing.T) {
+		t.Parallel()
+		assert.Contains(t, serviceUmbrellaLinkCmd.Long, "backend, frontend, mobile")
+		assert.Contains(t, serviceUmbrellaLinkCmd.Long, "directly to a shared cross umbrella")
+		assert.Contains(t, serviceUmbrellaLinkCmd.Example, "westyx service umbrella link backend platform-flags")
+	})
+
 	t.Run("surfaces server 409 error", func(t *testing.T) {
 		t.Parallel()
 		f := &fakeServiceUmbrellaAPI{

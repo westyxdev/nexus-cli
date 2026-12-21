@@ -90,8 +90,22 @@ func RunServiceUmbrellaList(ctx context.Context, env *Env, sapi ServiceUmbrellaA
 
 var serviceUmbrellaLinkCmd = &cobra.Command{
 	Use:   "link <service> <umbrella>",
-	Short: "Link a service to an umbrella (or an umbrella to a shared cross umbrella)",
-	Args:  exactArgs(2),
+	Short: "Link a service or umbrella to an own-kind or shared cross umbrella",
+	Long: `Link a service (or an own-kind umbrella) to an umbrella service in the same environment.
+
+Regular services (backend, frontend, mobile) can link directly to a same-kind
+umbrella, directly to a shared cross umbrella (no intermediate umbrella needed),
+or to both. Own-kind umbrellas can also link to a shared cross umbrella for
+two-level inheritance.`,
+	Example: `  # Link a regular service directly to a shared cross umbrella
+  westyx service umbrella link backend platform-flags
+
+  # Link a regular service to an own-kind umbrella
+  westyx service umbrella link payments be-common
+
+  # Link an own-kind umbrella to a shared cross umbrella (two-level inheritance)
+  westyx service umbrella link be-common platform-flags`,
+	Args: exactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		env, err := newEnv(cmd)
 		if err != nil {
