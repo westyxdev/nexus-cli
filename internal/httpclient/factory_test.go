@@ -137,7 +137,7 @@ func TestBaseTransport_AdminCLIChannelRoutingAndDataChannel(t *testing.T) {
 	}
 
 	// Enrolled admin_cli Tier 2 cert.
-	cliCertFile, cliKeyFile := issueClientCertFiles(t, dir, caCert, caKey, proto.RoleAdminCLI, "11111111-1111-1111-1111-111111111111", []string{"*"}, time.Hour)
+	cliCertFile, cliKeyFile := issueClientCertFiles(t, dir, caCert, caKey, proto.RoleAdminCLI, "11111111-1111-1111-1111-111111111111", []string{"*"})
 
 	var (
 		mu       sync.Mutex
@@ -296,7 +296,7 @@ func TestBaseTransport_TicketMinterDialingAdminHostDoesNotDeadlock(t *testing.T)
 	if err := os.WriteFile(nexusCAFile, caPEM, 0600); err != nil {
 		t.Fatal(err)
 	}
-	cliCertFile, cliKeyFile := issueClientCertFiles(t, dir, caCert, caKey, proto.RoleAdminCLI, "11111111-1111-1111-1111-111111111111", []string{"*"}, time.Hour)
+	cliCertFile, cliKeyFile := issueClientCertFiles(t, dir, caCert, caKey, proto.RoleAdminCLI, "11111111-1111-1111-1111-111111111111", []string{"*"})
 
 	backendCert := issueServerCert(t, caCert, caKey, "api.nexus.internal", "svc.nexus.internal")
 	backendSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -419,7 +419,7 @@ func issueServerCert(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.Privat
 	return cert
 }
 
-func issueClientCertFiles(t *testing.T, dir string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, role, tenantID string, slugs []string, ttl time.Duration) (certFile, keyFile string) {
+func issueClientCertFiles(t *testing.T, dir string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, role, tenantID string, slugs []string) (certFile, keyFile string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -436,7 +436,7 @@ func issueClientCertFiles(t *testing.T, dir string, caCert *x509.Certificate, ca
 		SerialNumber: big.NewInt(3),
 		Subject:      pkix.Name{CommonName: "wxnet-client"},
 		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(ttl),
+		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		URIs:         uris,
@@ -474,49 +474,7 @@ func startMockHub(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.PrivateKe
 		if onWS != nil {
 			onWS(r)
 		}
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		nc := websocket.NetConn(r.Context(), conn, websocket.MessageBinary)
-		ycfg := yamux.DefaultConfig()
-		ycfg.LogOutput = io.Discard
-		sess, err := yamux.Server(nc, ycfg)
-		if err != nil {
-			_ = nc.Close()
-			return
-		}
-		defer sess.Close() //nolint:errcheck
-		for {
-			stream, err := sess.AcceptStream()
-			if err != nil {
-				return
-			}
-			go func(s *yamux.Stream) {
-				defer s.Close() //nolint:errcheck
-				var req proto.StreamOpenRequest
-				if err := proto.ReadFrame(s, &req); err != nil {
-					return
-				}
-				if onStream != nil {
-					onStream(req)
-				}
-				raw, err := net.Dial("tcp", backendAddr)
-				if err != nil {
-					_ = proto.WriteFrame(s, proto.StreamOpenResponse{OK: false, Code: "dial_failed", Message: err.Error()})
-					return
-				}
-				defer raw.Close() //nolint:errcheck
-				if err := proto.WriteFrame(s, proto.StreamOpenResponse{OK: true}); err != nil {
-					return
-				}
-				go func() {
-					_, _ = io.Copy(raw, s)
-					_ = raw.Close()
-				}()
-				_, _ = io.Copy(s, raw)
-			}(stream)
-		}
+		serveMockHubWS(w, r, backendAddr, onStream)
 	}))
 	srv.TLS = &tls.Config{
 		Certificates: []tls.Certificate{srvCert},
@@ -526,4 +484,52 @@ func startMockHub(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.PrivateKe
 	}
 	srv.StartTLS()
 	return srv
+}
+
+func serveMockHubWS(w http.ResponseWriter, r *http.Request, backendAddr string, onStream func(proto.StreamOpenRequest)) {
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	nc := websocket.NetConn(r.Context(), conn, websocket.MessageBinary)
+	ycfg := yamux.DefaultConfig()
+	ycfg.LogOutput = io.Discard
+	sess, err := yamux.Server(nc, ycfg)
+	if err != nil {
+		_ = nc.Close()
+		return
+	}
+	defer sess.Close() //nolint:errcheck
+	for {
+		stream, err := sess.AcceptStream()
+		if err != nil {
+			return
+		}
+		go relayMockStream(stream, backendAddr, onStream)
+	}
+}
+
+func relayMockStream(s *yamux.Stream, backendAddr string, onStream func(proto.StreamOpenRequest)) {
+	defer s.Close() //nolint:errcheck
+	var req proto.StreamOpenRequest
+	if err := proto.ReadFrame(s, &req); err != nil {
+		return
+	}
+	if onStream != nil {
+		onStream(req)
+	}
+	raw, err := net.Dial("tcp", backendAddr)
+	if err != nil {
+		_ = proto.WriteFrame(s, proto.StreamOpenResponse{OK: false, Code: "dial_failed", Message: err.Error()})
+		return
+	}
+	defer raw.Close() //nolint:errcheck
+	if err := proto.WriteFrame(s, proto.StreamOpenResponse{OK: true}); err != nil {
+		return
+	}
+	go func() {
+		_, _ = io.Copy(raw, s)
+		_ = raw.Close()
+	}()
+	_, _ = io.Copy(s, raw)
 }

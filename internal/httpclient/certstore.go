@@ -107,51 +107,56 @@ func persistCertPairLocked(certPath, keyPath, expectedSerial string, certPEM, ke
 	return true, nil
 }
 
+// RenewOptions configures RenewCertIfDue.
+type RenewOptions struct {
+	HTTPBaseURL string
+	ConnectorID string
+	CertPath    string
+	KeyPath     string
+	HubCAs      *x509.CertPool
+	Logger      *slog.Logger
+}
+
 // RenewCertIfDue renews an enrolled Tier 2 certificate immediately when it is
 // past 50% of its validity window so short-lived CLI invocations never let an
 // enrollment silently expire. Falls back to info on renewal errors.
-func RenewCertIfDue(ctx context.Context, httpBaseURL, connectorID, certPath, keyPath string, info *ClientCertInfo, hubCAs *x509.CertPool, log *slog.Logger) *ClientCertInfo {
-	if info == nil || info.Expired || !IsCertPastHalfLife(info.Leaf) || httpBaseURL == "" {
+func RenewCertIfDue(ctx context.Context, info *ClientCertInfo, opts RenewOptions) *ClientCertInfo {
+	if info == nil || info.Expired || !IsCertPastHalfLife(info.Leaf) || opts.HTTPBaseURL == "" {
 		return info
 	}
 	renewCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	oldSerial := info.Leaf.SerialNumber.Text(16)
-	certPEM, keyPEM, err := tunnelclient.Renew(renewCtx, httpBaseURL, connectorID, info.Certificate, hubCAs)
+	certPEM, keyPEM, err := tunnelclient.Renew(renewCtx, opts.HTTPBaseURL, opts.ConnectorID, info.Certificate, opts.HubCAs)
 	if err != nil {
-		if log != nil {
-			log.Warn("overdue wxnet certificate renewal failed, continuing with current certificate", "error", err)
+		if opts.Logger != nil {
+			opts.Logger.Warn("overdue wxnet certificate renewal failed, continuing with current certificate", "error", err)
 		}
 		return info
 	}
+	renewed := parseRenewedCertInfo(certPEM, keyPEM, opts.Logger)
+	if renewed == nil {
+		return info
+	}
+	return persistRenewedOrFallback(info, renewed, oldSerial, certPEM, keyPEM, opts)
+}
+
+func parseRenewedCertInfo(certPEM, keyPEM []byte, log *slog.Logger) *ClientCertInfo {
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil || len(pair.Certificate) == 0 {
 		if log != nil {
 			log.Warn("renewed wxnet certificate failed validation", "error", err)
 		}
-		return info
+		return nil
 	}
 	leaf, err := x509.ParseCertificate(pair.Certificate[0])
 	if err != nil {
-		return info
+		return nil
 	}
 	pair.Leaf = leaf
 	role, tenantID, slugs, err := proto.ParseClientCertSANs(leaf)
 	if err != nil {
-		return info
-	}
-	updated, err := PersistRotatedCertPairAtomic(certPath, keyPath, oldSerial, certPEM, keyPEM)
-	if err != nil {
-		if log != nil {
-			log.Error("failed to persist renewed wxnet client certificate", "error", err)
-		}
-		return info
-	}
-	if !updated {
-		if fresh, fErr := InspectClientCert(certPath, keyPath); fErr == nil && !fresh.Expired {
-			return fresh
-		}
-		return info
+		return nil
 	}
 	return &ClientCertInfo{
 		Certificate:  pair,
@@ -163,6 +168,23 @@ func RenewCertIfDue(ctx context.Context, httpBaseURL, connectorID, certPath, key
 	}
 }
 
+func persistRenewedOrFallback(prev, renewed *ClientCertInfo, oldSerial string, certPEM, keyPEM []byte, opts RenewOptions) *ClientCertInfo {
+	updated, err := PersistRotatedCertPairAtomic(opts.CertPath, opts.KeyPath, oldSerial, certPEM, keyPEM)
+	if err != nil {
+		if opts.Logger != nil {
+			opts.Logger.Error("failed to persist renewed wxnet client certificate", "error", err)
+		}
+		return prev
+	}
+	if !updated {
+		if fresh, fErr := InspectClientCert(opts.CertPath, opts.KeyPath); fErr == nil && !fresh.Expired {
+			return fresh
+		}
+		return prev
+	}
+	return renewed
+}
+
 // NewCertRotationHandler returns an onRotated callback for tunnelclient.CertRotator
 // that atomically persists the rotated pair only when the on-disk serial still
 // matches the last known serial, then reconnects the active client.
@@ -172,22 +194,8 @@ func NewCertRotationHandler(certPath, keyPath, initialSerial string, getClient f
 	return func(certPEM, keyPEM []byte) {
 		if certPath != "" || keyPath != "" {
 			serialMu.Lock()
-			curSerial := expectedSerial
+			expectedSerial = persistAndAdvanceSerial(certPath, keyPath, expectedSerial, certPEM, keyPEM, log)
 			serialMu.Unlock()
-			updated, err := PersistRotatedCertPairAtomic(certPath, keyPath, curSerial, certPEM, keyPEM)
-			if err != nil {
-				if log != nil {
-					log.Error("failed to persist rotated wxnet client certificate", "error", err)
-				}
-			} else if updated {
-				if pair, pErr := tls.X509KeyPair(certPEM, keyPEM); pErr == nil && len(pair.Certificate) > 0 {
-					if leaf, lErr := x509.ParseCertificate(pair.Certificate[0]); lErr == nil {
-						serialMu.Lock()
-						expectedSerial = leaf.SerialNumber.Text(16)
-						serialMu.Unlock()
-					}
-				}
-			}
 		}
 		if getClient != nil {
 			if c := getClient(); c != nil {
@@ -195,4 +203,23 @@ func NewCertRotationHandler(certPath, keyPath, initialSerial string, getClient f
 			}
 		}
 	}
+}
+
+func persistAndAdvanceSerial(certPath, keyPath, curSerial string, certPEM, keyPEM []byte, log *slog.Logger) string {
+	updated, err := PersistRotatedCertPairAtomic(certPath, keyPath, curSerial, certPEM, keyPEM)
+	if err != nil {
+		if log != nil {
+			log.Error("failed to persist rotated wxnet client certificate", "error", err)
+		}
+		return curSerial
+	}
+	if !updated {
+		return curSerial
+	}
+	if pair, pErr := tls.X509KeyPair(certPEM, keyPEM); pErr == nil && len(pair.Certificate) > 0 {
+		if leaf, lErr := x509.ParseCertificate(pair.Certificate[0]); lErr == nil {
+			return leaf.SerialNumber.Text(16)
+		}
+	}
+	return curSerial
 }

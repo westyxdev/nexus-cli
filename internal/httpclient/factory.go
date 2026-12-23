@@ -407,7 +407,14 @@ func (b *BaseTransport) getAdminClient() (*tunnelclient.Client, error) {
 	if info == nil {
 		return nil, errors.New("wxnet: no enrolled admin_cli certificate")
 	}
-	info = RenewCertIfDue(b.runCtx, b.httpBaseURL, b.cfg.ConnectorID, b.cfg.ClientCertFile, b.cfg.ClientKeyFile, info, b.hubCAs, b.log)
+	info = RenewCertIfDue(b.runCtx, info, RenewOptions{
+		HTTPBaseURL: b.httpBaseURL,
+		ConnectorID: b.cfg.ConnectorID,
+		CertPath:    b.cfg.ClientCertFile,
+		KeyPath:     b.cfg.ClientKeyFile,
+		HubCAs:      b.hubCAs,
+		Logger:      b.log,
+	})
 	client, err := b.startMTLSClient(info)
 	if err != nil {
 		return nil, err
@@ -449,7 +456,14 @@ func (b *BaseTransport) DataTunnelClient(_ context.Context) (*tunnelclient.Clien
 	var client *tunnelclient.Client
 	var err error
 	if workloadInfo != nil {
-		workloadInfo = RenewCertIfDue(b.runCtx, b.httpBaseURL, b.cfg.ConnectorID, b.cfg.ClientCertFile, b.cfg.ClientKeyFile, workloadInfo, b.hubCAs, b.log)
+		workloadInfo = RenewCertIfDue(b.runCtx, workloadInfo, RenewOptions{
+			HTTPBaseURL: b.httpBaseURL,
+			ConnectorID: b.cfg.ConnectorID,
+			CertPath:    b.cfg.ClientCertFile,
+			KeyPath:     b.cfg.ClientKeyFile,
+			HubCAs:      b.hubCAs,
+			Logger:      b.log,
+		})
 		client, err = b.startMTLSClient(workloadInfo)
 	} else {
 		auth := NewTicketAuth(b.mintTicket, b.hubCAs)

@@ -326,7 +326,17 @@ func DeviceFlowWithClient(ctx context.Context, ep endpoint.Config, out io.Writer
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	return deviceFlowPoll(ctx, hc, ep, out, sigCh, dar.DeviceCode, pollInterval, deadline)
+	return deviceFlowPoll(ctx, hc, ep, out, sigCh, devicePollParams{
+		deviceCode:   dar.DeviceCode,
+		pollInterval: pollInterval,
+		deadline:     deadline,
+	})
+}
+
+type devicePollParams struct {
+	deviceCode   string
+	pollInterval time.Duration
+	deadline     time.Time
 }
 
 // deviceFlowPoll polls the token endpoint until the user authorizes the device,
@@ -339,10 +349,11 @@ func deviceFlowPoll(
 	ep endpoint.Config,
 	out io.Writer,
 	sigCh <-chan os.Signal,
-	deviceCode string,
-	pollInterval time.Duration,
-	deadline time.Time,
+	params devicePollParams,
 ) (*Tokens, error) {
+	pollInterval := params.pollInterval
+	deadline := params.deadline
+	deviceCode := params.deviceCode
 	tokenURL := ep.KeycloakIssuer + tokenEndpointPath
 	var networkErrCount int
 

@@ -34,40 +34,9 @@ func devRunBroker(ctx context.Context, env *Env, target devRunTarget) (*devbroke
 		fmt.Fprintf(env.Err, "⚠ %s has no /__westyx proxy - the browser SDK cannot reach its session; run 'westyx dev setup'\n", file)
 	}
 
-	var tunnelUpstream *http.Transport
-	var closeTunnel func()
-	targetHost := httpclient.HostFromURL(target.Endpoint)
-	if strings.TrimSpace(env.HubURL) != "" && targetHost != "" && !httpclient.IsLoopbackHost(targetHost) {
-		rootCAs, err := httpclient.LoadCAPool(env.CACertFile, true)
-		if err != nil {
-			return nil, nil, err
-		}
-		client, closeClient, err := startDevRunTunnelClient(ctx, env)
-		if err != nil {
-			if target.FromCredential {
-				fmt.Fprintf(env.Err, "⚠ Could not start wxnet tunnel (%v) - running dev broker without tunnel proxy in offline mode\n", err)
-			} else {
-				return nil, nil, err
-			}
-		} else {
-			tunnelUpstream = &http.Transport{
-				TLSClientConfig: &tls.Config{
-					MinVersion: tls.VersionTLS13,
-					RootCAs:    rootCAs,
-				},
-				DialContext: func(dialCtx context.Context, _, addr string) (net.Conn, error) {
-					host := addr
-					if h, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
-						host = h
-					}
-					return client.DialTunnel(dialCtx, proto.ChannelData, host)
-				},
-			}
-			closeTunnel = func() {
-				tunnelUpstream.CloseIdleConnections()
-				closeClient()
-			}
-		}
+	tunnelUpstream, closeTunnel, err := setupDevRunBrokerTunnel(ctx, env, target)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	broker, err := devbroker.StartWithOptions(devbroker.Options{
@@ -97,6 +66,42 @@ func devRunBroker(ctx context.Context, env *Env, target devRunTarget) (*devbroke
 		}
 	}
 	return broker, cleanup, nil
+}
+
+func setupDevRunBrokerTunnel(ctx context.Context, env *Env, target devRunTarget) (*http.Transport, func(), error) {
+	targetHost := httpclient.HostFromURL(target.Endpoint)
+	if strings.TrimSpace(env.HubURL) == "" || targetHost == "" || httpclient.IsLoopbackHost(targetHost) {
+		return nil, nil, nil
+	}
+	rootCAs, err := httpclient.LoadCAPool(env.CACertFile, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	client, closeClient, err := startDevRunTunnelClient(ctx, env)
+	if err != nil {
+		if target.FromCredential {
+			fmt.Fprintf(env.Err, "⚠ Could not start wxnet tunnel (%v) - running dev broker without tunnel proxy in offline mode\n", err)
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			RootCAs:    rootCAs,
+		},
+		DialContext: func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+			host := addr
+			if h, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+				host = h
+			}
+			return client.DialTunnel(dialCtx, proto.ChannelData, host)
+		},
+	}
+	return tr, func() {
+		tr.CloseIdleConnections()
+		closeClient()
+	}, nil
 }
 
 // devRunSupervisor is the injected runFn, or runner.RunScript.

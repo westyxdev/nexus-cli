@@ -59,6 +59,8 @@ func Start(serviceName, endpoint string, lookup func() ([]devcreds.Entry, error)
 	})
 }
 
+const streamUpstreamPath = "/v1/stream"
+
 // StartWithOptions listens on 127.0.0.1:0 and optionally mounts a strictly
 // allowlisted /__westyx/api/* reverse proxy backed by TunnelUpstream.
 func StartWithOptions(opts Options) (*Broker, error) {
@@ -68,25 +70,60 @@ func StartWithOptions(opts Options) (*Broker, error) {
 		nowFn = time.Now
 	}
 
-	var targetURL *url.URL
-	if opts.TunnelUpstream != nil {
-		u, err := url.Parse(endpoint)
-		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-			return nil, fmt.Errorf("invalid tunnel upstream endpoint %q", endpoint)
-		}
-		targetURL = u
-	}
-
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
+	targetURL, err := parseUpstreamURL(endpoint, opts.TunnelUpstream != nil)
+	if err != nil {
 		return nil, err
 	}
-	secret := base64.RawURLEncoding.EncodeToString(raw)
+
+	secret, err := newBrokerSecret()
+	if err != nil {
+		return nil, err
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
 
+	handler := newBrokerHandler(opts, endpoint, secret, targetURL, nowFn)
+	brokerCtx, brokerCancel := context.WithCancel(context.Background())
+	b := &Broker{
+		listener: listener,
+		cancel:   brokerCancel,
+		server: &http.Server{
+			Handler:           handler,
+			ReadHeaderTimeout: 5 * time.Second,
+			BaseContext:       func(net.Listener) context.Context { return brokerCtx },
+		},
+		url:  "http://" + listener.Addr().String() + "/" + secret,
+		done: make(chan struct{}),
+	}
+	go func() {
+		defer close(b.done)
+		_ = b.server.Serve(listener)
+	}()
+	return b, nil
+}
+
+func parseUpstreamURL(endpoint string, require bool) (*url.URL, error) {
+	if !require {
+		return nil, nil
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, fmt.Errorf("invalid tunnel upstream endpoint %q", endpoint)
+	}
+	return u, nil
+}
+
+func newBrokerSecret() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func newBrokerHandler(opts Options, endpoint, secret string, targetURL *url.URL, nowFn func() time.Time) http.Handler {
 	sessionPath := "/" + secret + "/__westyx/session"
 	apiPrefix := "/" + secret + "/__westyx/api"
 	allowedRoutes := map[string]struct {
@@ -94,12 +131,12 @@ func StartWithOptions(opts Options) (*Broker, error) {
 		upstreamPath string
 	}{
 		apiPrefix + "/v1/sync":              {method: http.MethodGet, upstreamPath: "/v1/sync"},
-		apiPrefix + "/v1/stream":            {method: http.MethodGet, upstreamPath: "/v1/stream"},
+		apiPrefix + streamUpstreamPath:      {method: http.MethodGet, upstreamPath: streamUpstreamPath},
 		apiPrefix + "/v1/flags/evaluate-ab": {method: http.MethodPost, upstreamPath: "/v1/flags/evaluate-ab"},
 	}
 
 	// Exact routes only: no path cleaning, no redirect, no 405 - nothing that confirms a route exists.
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawPath != "" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -120,24 +157,6 @@ func StartWithOptions(opts Options) (*Broker, error) {
 		}
 		w.WriteHeader(http.StatusNotFound)
 	})
-
-	brokerCtx, brokerCancel := context.WithCancel(context.Background())
-	b := &Broker{
-		listener: listener,
-		cancel:   brokerCancel,
-		server: &http.Server{
-			Handler:           handler,
-			ReadHeaderTimeout: 5 * time.Second,
-			BaseContext:       func(net.Listener) context.Context { return brokerCtx },
-		},
-		url:  "http://" + listener.Addr().String() + "/" + secret,
-		done: make(chan struct{}),
-	}
-	go func() {
-		defer close(b.done)
-		_ = b.server.Serve(listener)
-	}()
-	return b, nil
 }
 
 func serveSession(w http.ResponseWriter, serviceName, endpoint string, tunnelActive bool, lookup func() ([]devcreds.Entry, error), now func() time.Time) {
@@ -183,7 +202,7 @@ func proxyAPIRequest(w http.ResponseWriter, r *http.Request, targetURL *url.URL,
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Set("Cache-Control", "no-store")
 			resp.Header.Set("Access-Control-Expose-Headers", "ETag, Retry-After")
-			if upstreamPath == "/v1/stream" {
+			if upstreamPath == streamUpstreamPath {
 				resp.Header.Set("X-Accel-Buffering", "no")
 			}
 			return nil

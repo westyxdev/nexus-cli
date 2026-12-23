@@ -2,8 +2,10 @@ package cmd
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strconv"
 	"strings"
@@ -51,30 +53,11 @@ func startDevRunTunnelClient(ctx context.Context, env *Env) (*tunnelclient.Clien
 	// Keep the tunnel alive across SIGINT/SIGTERM until cmd.Wait() finishes.
 	tunnelCtx, cancelTunnel := context.WithCancel(context.WithoutCancel(ctx))
 
-	var certFile, keyFile string
-	if env.Store != nil {
-		if c, k, _, pathErr := env.Store.TunnelCertPaths(); pathErr == nil {
-			certFile, keyFile = c, k
-		}
-	}
-	var auth tunnelclient.AuthProvider
-	var rotator *tunnelclient.CertRotator
 	var clientRef *tunnelclient.Client
-	if certFile != "" && keyFile != "" {
-		if info, certErr := httpclient.InspectClientCert(certFile, keyFile); certErr == nil && info.CanUseDataChannel() {
-			info = httpclient.RenewCertIfDue(tunnelCtx, httpBaseURL, env.ConnectorID, certFile, keyFile, info, hubCAs, log)
-			onRotated := httpclient.NewCertRotationHandler(certFile, keyFile, info.Leaf.SerialNumber.Text(16), func() *tunnelclient.Client { return clientRef }, log)
-			rotator = tunnelclient.NewCertRotator(httpBaseURL, env.ConnectorID, info.Certificate, hubCAs, onRotated, log)
-			auth = &tunnelclient.MTLSAuth{GetClientCert: rotator.GetCertificate, RootCAs: hubCAs}
-		}
-	}
-	if auth == nil {
-		minter := envTicketMinter(env)
-		if minter == nil {
-			cancelTunnel()
-			return nil, nil, errors.New("wxnet tunnel requires an enrolled workload certificate or authenticated API client to mint tickets")
-		}
-		auth = httpclient.NewTicketAuth(minter, hubCAs)
+	auth, rotator, err := resolveDevRunTunnelAuth(tunnelCtx, env, httpBaseURL, hubCAs, log, func() *tunnelclient.Client { return clientRef })
+	if err != nil {
+		cancelTunnel()
+		return nil, nil, err
 	}
 
 	client, err := tunnelclient.New(tunnelclient.Config{
@@ -109,6 +92,31 @@ func startDevRunTunnelClient(ctx context.Context, env *Env) (*tunnelclient.Clien
 		_ = client.Close()
 	}
 	return client, cleanup, nil
+}
+
+func resolveDevRunTunnelAuth(ctx context.Context, env *Env, httpBaseURL string, hubCAs *x509.CertPool, log *slog.Logger, getClient func() *tunnelclient.Client) (tunnelclient.AuthProvider, *tunnelclient.CertRotator, error) {
+	if env.Store != nil {
+		if certFile, keyFile, _, pathErr := env.Store.TunnelCertPaths(); pathErr == nil && certFile != "" && keyFile != "" {
+			if info, certErr := httpclient.InspectClientCert(certFile, keyFile); certErr == nil && info.CanUseDataChannel() {
+				info = httpclient.RenewCertIfDue(ctx, info, httpclient.RenewOptions{
+					HTTPBaseURL: httpBaseURL,
+					ConnectorID: env.ConnectorID,
+					CertPath:    certFile,
+					KeyPath:     keyFile,
+					HubCAs:      hubCAs,
+					Logger:      log,
+				})
+				onRotated := httpclient.NewCertRotationHandler(certFile, keyFile, info.Leaf.SerialNumber.Text(16), getClient, log)
+				rotator := tunnelclient.NewCertRotator(httpBaseURL, env.ConnectorID, info.Certificate, hubCAs, onRotated, log)
+				return &tunnelclient.MTLSAuth{GetClientCert: rotator.GetCertificate, RootCAs: hubCAs}, rotator, nil
+			}
+		}
+	}
+	minter := envTicketMinter(env)
+	if minter == nil {
+		return nil, nil, errors.New("wxnet tunnel requires an enrolled workload certificate or authenticated API client to mint tickets")
+	}
+	return httpclient.NewTicketAuth(minter, hubCAs), nil, nil
 }
 
 // devRunEphemeralProxy starts a 127.0.0.1:0 CONNECT proxy scoped strictly to
