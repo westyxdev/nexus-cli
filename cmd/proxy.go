@@ -2,9 +2,11 @@ package cmd
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
@@ -131,43 +133,14 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		return err
 	}
 
-	certFile, keyFile := opts.ClientCertFile, opts.ClientKeyFile
-	if (certFile == "" || keyFile == "") && opts.Store != nil {
-		if c, k, _, pathErr := opts.Store.TunnelCertPaths(); pathErr == nil {
-			certFile, keyFile = c, k
-		}
-	}
-
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
-
 	log := httpclient.NewWarnLogger(opts.Err)
 
-	var auth tunnelclient.AuthProvider
-	var rotator *tunnelclient.CertRotator
 	var clientRef *tunnelclient.Client
-	var certInfo *httpclient.ClientCertInfo
-	if certFile != "" && keyFile != "" {
-		// Only workload certs with explicit non-wildcard slugs may open ChannelData streams.
-		if info, certErr := httpclient.InspectClientCert(certFile, keyFile); certErr == nil && info.CanUseDataChannel() {
-			certInfo = info
-		}
-	}
-
-	if certInfo != nil {
-		certInfo = httpclient.RenewCertIfDue(runCtx, httpBaseURL, opts.ConnectorID, certFile, keyFile, certInfo, hubCAs, log)
-		onRotated := httpclient.NewCertRotationHandler(certFile, keyFile, certInfo.Leaf.SerialNumber.Text(16), func() *tunnelclient.Client { return clientRef }, log)
-		rotator = tunnelclient.NewCertRotator(httpBaseURL, opts.ConnectorID, certInfo.Certificate, hubCAs, onRotated, log)
-		auth = &tunnelclient.MTLSAuth{GetClientCert: rotator.GetCertificate, RootCAs: hubCAs}
-	} else {
-		// Validate active tenant upfront in ticket mode before dialing wxnet-hub.
-		if !isUUID(opts.TenantID) {
-			return clierror.ErrUsage("no active tenant selected - run 'westyx tenant set <tenant>' or enroll a workload certificate with 'westyx tunnel enroll'")
-		}
-		if opts.MintTicket == nil {
-			return errors.New("tunnel ticket minter is required in ticket mode")
-		}
-		auth = httpclient.NewTicketAuth(opts.MintTicket, hubCAs)
+	auth, rotator, err := resolveProxyAuth(runCtx, opts, httpBaseURL, hubCAs, log, func() *tunnelclient.Client { return clientRef })
+	if err != nil {
+		return err
 	}
 
 	client, err := tunnelclient.New(tunnelclient.Config{
@@ -206,12 +179,53 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		return fmt.Errorf("listen on %s: %w", listenAddr, err)
 	}
 
+	serveErr := serveConnectProxy(ctx, opts, client, ln, log)
+	time.Sleep(proxyDrainWait)
+	cancelRun()
+	<-rotatorDone
+	_ = client.Close()
+	return serveErr
+}
+
+func resolveProxyAuth(ctx context.Context, opts ProxyOptions, httpBaseURL string, hubCAs *x509.CertPool, log *slog.Logger, getClient func() *tunnelclient.Client) (tunnelclient.AuthProvider, *tunnelclient.CertRotator, error) {
+	certFile, keyFile := opts.ClientCertFile, opts.ClientKeyFile
+	if (certFile == "" || keyFile == "") && opts.Store != nil {
+		if c, k, _, pathErr := opts.Store.TunnelCertPaths(); pathErr == nil {
+			certFile, keyFile = c, k
+		}
+	}
+	if certFile != "" && keyFile != "" {
+		// Only workload certs with explicit non-wildcard slugs may open ChannelData streams.
+		if info, certErr := httpclient.InspectClientCert(certFile, keyFile); certErr == nil && info.CanUseDataChannel() {
+			info = httpclient.RenewCertIfDue(ctx, info, httpclient.RenewOptions{
+				HTTPBaseURL: httpBaseURL,
+				ConnectorID: opts.ConnectorID,
+				CertPath:    certFile,
+				KeyPath:     keyFile,
+				HubCAs:      hubCAs,
+				Logger:      log,
+			})
+			onRotated := httpclient.NewCertRotationHandler(certFile, keyFile, info.Leaf.SerialNumber.Text(16), getClient, log)
+			rotator := tunnelclient.NewCertRotator(httpBaseURL, opts.ConnectorID, info.Certificate, hubCAs, onRotated, log)
+			return &tunnelclient.MTLSAuth{GetClientCert: rotator.GetCertificate, RootCAs: hubCAs}, rotator, nil
+		}
+	}
+	// Validate active tenant upfront in ticket mode before dialing wxnet-hub.
+	if !isUUID(opts.TenantID) {
+		return nil, nil, clierror.ErrUsage("no active tenant selected - run 'westyx tenant set <tenant>' or enroll a workload certificate with 'westyx tunnel enroll'")
+	}
+	if opts.MintTicket == nil {
+		return nil, nil, errors.New("tunnel ticket minter is required in ticket mode")
+	}
+	return httpclient.NewTicketAuth(opts.MintTicket, hubCAs), nil, nil
+}
+
+func serveConnectProxy(ctx context.Context, opts ProxyOptions, client *tunnelclient.Client, ln net.Listener, log *slog.Logger) error {
 	proxy := tunnelclient.NewConnectProxy(client, tunnelclient.ProxyConfig{
 		AllowedDomains: opts.AllowedDomains,
 		Channel:        proto.ChannelData,
 		Logger:         log,
 	})
-
 	serveDone := make(chan error, 1)
 	go func() {
 		serveDone <- proxy.Serve(ln)
@@ -230,11 +244,6 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	case <-ctx.Done():
 	case serveErr = <-serveDone:
 	}
-
 	_ = proxy.Close()
-	time.Sleep(proxyDrainWait)
-	cancelRun()
-	<-rotatorDone
-	_ = client.Close()
 	return serveErr
 }

@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/tls"
 	"crypto/x509"
 	"io"
@@ -65,53 +66,9 @@ func TestDevRun_BackendWithHubURL_StartsEphemeralProxyAndUsesSupervisedRun(t *te
 	backend.StartTLS()
 	defer backend.Close()
 
-	hubCert := makeTestServerCert(t, caCert, caKey, "127.0.0.1")
-	hub := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		nc := websocket.NetConn(r.Context(), conn, websocket.MessageBinary)
-		ycfg := yamux.DefaultConfig()
-		ycfg.LogOutput = io.Discard
-		sess, err := yamux.Server(nc, ycfg)
-		if err != nil {
-			_ = nc.Close()
-			return
-		}
-		defer sess.Close() //nolint:errcheck
-		for {
-			s, err := sess.AcceptStream()
-			if err != nil {
-				return
-			}
-			go func(stream *yamux.Stream) {
-				defer stream.Close() //nolint:errcheck
-				var req proto.StreamOpenRequest
-				if err := proto.ReadFrame(stream, &req); err != nil {
-					return
-				}
-				if req.TargetHost != "pay.nexus.internal" || req.Channel != proto.ChannelData {
-					_ = proto.WriteFrame(stream, proto.StreamOpenResponse{OK: false, Code: "denied"})
-					return
-				}
-				raw, err := net.Dial("tcp", backend.Listener.Addr().String())
-				if err != nil {
-					_ = proto.WriteFrame(stream, proto.StreamOpenResponse{OK: false, Code: "dial_failed"})
-					return
-				}
-				defer raw.Close() //nolint:errcheck
-				_ = proto.WriteFrame(stream, proto.StreamOpenResponse{OK: true})
-				go func() {
-					_, _ = io.Copy(raw, stream)
-					_ = raw.Close()
-				}()
-				_, _ = io.Copy(stream, raw)
-			}(s)
-		}
-	}))
-	hub.TLS = &tls.Config{Certificates: []tls.Certificate{hubCert}, MinVersion: tls.VersionTLS13}
-	hub.StartTLS()
+	hub := startMockDataHub(t, caCert, caKey, backend.Listener.Addr().String(), func(req proto.StreamOpenRequest) bool {
+		return req.TargetHost == "pay.nexus.internal" && req.Channel == proto.ChannelData
+	})
 	defer hub.Close()
 
 	cwd := filepath.Join(dir, "app")
@@ -185,24 +142,7 @@ script "start" {
 			// ephemeral proxy stays alive (context.WithoutCancel) until RunScript returns.
 			cancel()
 			time.Sleep(50 * time.Millisecond)
-
-			proxyURL, _ := url.Parse("http://127.0.0.1:" + port)
-			hc := &http.Client{
-				Timeout: 5 * time.Second,
-				Transport: &http.Transport{
-					Proxy:           http.ProxyURL(proxyURL),
-					TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13},
-				},
-			}
-			resp, reqErr := hc.Get("https://pay.nexus.internal/v1/sync")
-			if reqErr != nil {
-				t.Fatalf("proxy died before child exited: %v", reqErr)
-			}
-			body, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if string(body) != "shutdown-ok" {
-				t.Errorf("body = %q, want shutdown-ok", body)
-			}
+			assertEphemeralProxyAlive(t, port, pool)
 			return nil
 		},
 	)
@@ -215,4 +155,87 @@ script "start" {
 	if !runCalled {
 		t.Fatal("expected supervised RunScript to be called when hub_url is active")
 	}
+}
+
+func assertEphemeralProxyAlive(t *testing.T, port string, pool *x509.CertPool) {
+	t.Helper()
+	proxyURL, _ := url.Parse("http://127.0.0.1:" + port)
+	hc := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13},
+		},
+	}
+	resp, reqErr := hc.Get("https://pay.nexus.internal/v1/sync")
+	if reqErr != nil {
+		t.Fatalf("proxy died before child exited: %v", reqErr)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "shutdown-ok" {
+		t.Errorf("body = %q, want shutdown-ok", body)
+	}
+}
+
+func startMockDataHub(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, backendAddr string, allow func(proto.StreamOpenRequest) bool) *httptest.Server {
+	t.Helper()
+	hubCert := makeTestServerCert(t, caCert, caKey, "127.0.0.1")
+	hub := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ws/client" {
+			http.NotFound(w, r)
+			return
+		}
+		serveMockDataHubWS(w, r, backendAddr, allow)
+	}))
+	hub.TLS = &tls.Config{Certificates: []tls.Certificate{hubCert}, MinVersion: tls.VersionTLS13}
+	hub.StartTLS()
+	return hub
+}
+
+func serveMockDataHubWS(w http.ResponseWriter, r *http.Request, backendAddr string, allow func(proto.StreamOpenRequest) bool) {
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	nc := websocket.NetConn(r.Context(), conn, websocket.MessageBinary)
+	ycfg := yamux.DefaultConfig()
+	ycfg.LogOutput = io.Discard
+	sess, err := yamux.Server(nc, ycfg)
+	if err != nil {
+		_ = nc.Close()
+		return
+	}
+	defer sess.Close() //nolint:errcheck
+	for {
+		s, err := sess.AcceptStream()
+		if err != nil {
+			return
+		}
+		go relayMockDataStream(s, backendAddr, allow)
+	}
+}
+
+func relayMockDataStream(stream *yamux.Stream, backendAddr string, allow func(proto.StreamOpenRequest) bool) {
+	defer stream.Close() //nolint:errcheck
+	var req proto.StreamOpenRequest
+	if err := proto.ReadFrame(stream, &req); err != nil {
+		return
+	}
+	if allow != nil && !allow(req) {
+		_ = proto.WriteFrame(stream, proto.StreamOpenResponse{OK: false, Code: "denied"})
+		return
+	}
+	raw, err := net.Dial("tcp", backendAddr)
+	if err != nil {
+		_ = proto.WriteFrame(stream, proto.StreamOpenResponse{OK: false, Code: "dial_failed"})
+		return
+	}
+	defer raw.Close() //nolint:errcheck
+	_ = proto.WriteFrame(stream, proto.StreamOpenResponse{OK: true})
+	go func() {
+		_, _ = io.Copy(raw, stream)
+		_ = raw.Close()
+	}()
+	_, _ = io.Copy(stream, raw)
 }

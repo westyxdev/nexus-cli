@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
-	"github.com/hashicorp/yamux"
 	"github.com/westyxdev/wxnet/pkg/proto"
 )
 
@@ -64,57 +61,9 @@ func TestProxy_ForwardsCONNECTOverTunnel(t *testing.T) {
 	backend.StartTLS()
 	defer backend.Close()
 
-	hubCert := makeTestServerCert(t, caCert, caKey, "127.0.0.1")
-	hub := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/ws/client" {
-			http.NotFound(w, r)
-			return
-		}
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		nc := websocket.NetConn(r.Context(), conn, websocket.MessageBinary)
-		ycfg := yamux.DefaultConfig()
-		ycfg.LogOutput = io.Discard
-		sess, err := yamux.Server(nc, ycfg)
-		if err != nil {
-			_ = nc.Close()
-			return
-		}
-		defer sess.Close() //nolint:errcheck
-		for {
-			s, err := sess.AcceptStream()
-			if err != nil {
-				return
-			}
-			go func(stream *yamux.Stream) {
-				defer stream.Close() //nolint:errcheck
-				var req proto.StreamOpenRequest
-				if err := proto.ReadFrame(stream, &req); err != nil {
-					return
-				}
-				if req.Channel != proto.ChannelData {
-					_ = proto.WriteFrame(stream, proto.StreamOpenResponse{OK: false, Code: "wrong_channel"})
-					return
-				}
-				raw, err := net.Dial("tcp", backend.Listener.Addr().String())
-				if err != nil {
-					_ = proto.WriteFrame(stream, proto.StreamOpenResponse{OK: false, Code: "dial_failed"})
-					return
-				}
-				defer raw.Close() //nolint:errcheck
-				_ = proto.WriteFrame(stream, proto.StreamOpenResponse{OK: true})
-				go func() {
-					_, _ = io.Copy(raw, stream)
-					_ = raw.Close()
-				}()
-				_, _ = io.Copy(stream, raw)
-			}(s)
-		}
-	}))
-	hub.TLS = &tls.Config{Certificates: []tls.Certificate{hubCert}, MinVersion: tls.VersionTLS13}
-	hub.StartTLS()
+	hub := startMockDataHub(t, caCert, caKey, backend.Listener.Addr().String(), func(req proto.StreamOpenRequest) bool {
+		return req.Channel == proto.ChannelData
+	})
 	defer hub.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())

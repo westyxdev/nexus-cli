@@ -188,99 +188,29 @@ func readBootstrapSecret(secretFile string, secretStdin bool, stdin io.Reader) (
 // RunTunnelEnroll exchanges a Tier 2 bootstrap token for an mTLS client certificate,
 // persists cert/key/CA at mode 0600 (0700 dir), and saves hub settings to config.json.
 func RunTunnelEnroll(ctx context.Context, opts TunnelEnrollOptions) error {
-	if opts.Store == nil {
-		return errors.New("config store is required")
-	}
-	if strings.TrimSpace(opts.TokenID) == "" {
-		return clierror.ErrUsage("--token-id is required")
-	}
-	if strings.TrimSpace(opts.TokenSecret) == "" {
-		return clierror.ErrUsage("bootstrap token secret is required")
-	}
-	wsURL, httpBaseURL, err := httpclient.NormalizeHubURL(opts.HubURL)
-	if err != nil {
-		return clierror.ErrUsage(err.Error())
-	}
-
-	hubCAPath := strings.TrimSpace(opts.HubCACert)
-	if hubCAPath != "" {
-		if abs, absErr := filepath.Abs(hubCAPath); absErr == nil {
-			hubCAPath = abs
-		}
-	}
-	caCertPath := strings.TrimSpace(opts.CACertFile)
-	if caCertPath != "" {
-		if abs, absErr := filepath.Abs(caCertPath); absErr == nil {
-			caCertPath = abs
-		}
-	}
-
-	hubCAs, err := httpclient.LoadCAPool(hubCAPath, false)
+	wsURL, httpBaseURL, prep, err := prepareEnrollInputs(opts)
 	if err != nil {
 		return err
 	}
-	if _, err := httpclient.LoadCAPool(caCertPath, true); err != nil {
-		return err
-	}
-
-	certPath, keyPath, caPath, err := opts.Store.TunnelCertPaths()
-	if err != nil {
-		return err
-	}
-	// Verify the profile cert directory is writable before consuming the single-use token.
-	certDir := filepath.Dir(certPath)
-	if err := os.MkdirAll(certDir, 0700); err != nil {
-		return fmt.Errorf("create tunnel certificate directory: %w", err)
-	}
-	probe, err := os.CreateTemp(certDir, ".write-check-*")
-	if err != nil {
-		return fmt.Errorf("tunnel certificate directory is not writable: %w", err)
-	}
-	_ = probe.Close()
-	_ = os.Remove(probe.Name())
 
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS13,
-		RootCAs:    hubCAs,
+		RootCAs:    prep.hubCAs,
 	}
 	certPEM, keyPEM, caPEM, err := tunnelclient.Enroll(ctx, httpBaseURL, opts.ConnectorID, opts.TokenID, opts.TokenSecret, tlsCfg)
 	if err != nil {
 		return fmt.Errorf("tunnel enrollment failed: %w", err)
 	}
 
-	pair, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil || len(pair.Certificate) == 0 {
-		return fmt.Errorf("enrolled certificate/key pair is invalid: %w", err)
-	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return fmt.Errorf("parse enrolled certificate: %w", err)
-	}
-	role, tenantID, _, err := proto.ParseClientCertSANs(leaf)
-	if err != nil {
-		return fmt.Errorf("enrolled certificate SANs are invalid: %w", err)
-	}
-
-	if err := httpclient.PersistCertPairAtomic(certPath, keyPath, certPEM, keyPEM); err != nil {
-		return err
-	}
-	writtenCAPath := ""
-	if len(strings.TrimSpace(string(caPEM))) > 0 {
-		if err := config.WriteFileAtomic(caPath, caPEM, 0600); err != nil {
-			return fmt.Errorf("write tunnel CA certificate: %w", err)
-		}
-		writtenCAPath = caPath
-	}
-
-	cfg, err := opts.Store.Load()
+	leaf, role, tenantID, err := validateEnrolledCert(certPEM, keyPEM)
 	if err != nil {
 		return err
 	}
-	cfg.HubURL = wsURL
-	cfg.ConnectorID = opts.ConnectorID
-	cfg.HubCACert = hubCAPath
-	cfg.CACertFile = caCertPath
-	if err := opts.Store.Save(cfg); err != nil {
+	writtenCAPath, err := persistEnrollArtifacts(prep, certPEM, keyPEM, caPEM)
+	if err != nil {
+		return err
+	}
+	if err := saveEnrollConfig(opts.Store, wsURL, opts.ConnectorID, prep.hubCAPath, prep.caCertPath); err != nil {
 		return err
 	}
 
@@ -293,29 +223,141 @@ func RunTunnelEnroll(ctx context.Context, opts TunnelEnrollOptions) error {
 		TenantID:    tenantID,
 		Serial:      leaf.SerialNumber.Text(16),
 		ExpiresAt:   leaf.NotAfter.UTC().Format(time.RFC3339),
-		CertPath:    certPath,
-		KeyPath:     keyPath,
+		CertPath:    prep.certPath,
+		KeyPath:     prep.keyPath,
 		CAPath:      writtenCAPath,
 	}
+	return writeEnrollResult(opts.Out, opts.Format, result)
+}
 
-	if opts.Format == "json" {
-		return json.NewEncoder(opts.Out).Encode(result)
+type enrollPrepared struct {
+	hubCAPath  string
+	caCertPath string
+	hubCAs     *x509.CertPool
+	certPath   string
+	keyPath    string
+	caPath     string
+}
+
+func prepareEnrollInputs(opts TunnelEnrollOptions) (wsURL, httpBaseURL string, prep enrollPrepared, err error) {
+	if opts.Store == nil {
+		return "", "", prep, errors.New("config store is required")
 	}
-	fmt.Fprintf(opts.Out, "✓ Enrolled wxnet tunnel certificate for profile %q\n", result.Profile)
-	fmt.Fprintf(opts.Out, "  Hub URL:      %s\n", result.HubURL)
+	if strings.TrimSpace(opts.TokenID) == "" {
+		return "", "", prep, clierror.ErrUsage("--token-id is required")
+	}
+	if strings.TrimSpace(opts.TokenSecret) == "" {
+		return "", "", prep, clierror.ErrUsage("bootstrap token secret is required")
+	}
+	wsURL, httpBaseURL, err = httpclient.NormalizeHubURL(opts.HubURL)
+	if err != nil {
+		return "", "", prep, clierror.ErrUsage(err.Error())
+	}
+
+	prep.hubCAPath = absOrTrim(opts.HubCACert)
+	prep.caCertPath = absOrTrim(opts.CACertFile)
+	prep.hubCAs, err = httpclient.LoadCAPool(prep.hubCAPath, false)
+	if err != nil {
+		return "", "", prep, err
+	}
+	if _, err = httpclient.LoadCAPool(prep.caCertPath, true); err != nil {
+		return "", "", prep, err
+	}
+
+	prep.certPath, prep.keyPath, prep.caPath, err = opts.Store.TunnelCertPaths()
+	if err != nil {
+		return "", "", prep, err
+	}
+	if err = checkDirWritable(filepath.Dir(prep.certPath)); err != nil {
+		return "", "", prep, err
+	}
+	return wsURL, httpBaseURL, prep, nil
+}
+
+func absOrTrim(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(trimmed); err == nil {
+		return abs
+	}
+	return trimmed
+}
+
+func checkDirWritable(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("create tunnel certificate directory: %w", err)
+	}
+	probe, err := os.CreateTemp(dir, ".write-check-*")
+	if err != nil {
+		return fmt.Errorf("tunnel certificate directory is not writable: %w", err)
+	}
+	_ = probe.Close()
+	_ = os.Remove(probe.Name())
+	return nil
+}
+
+func validateEnrolledCert(certPEM, keyPEM []byte) (*x509.Certificate, string, string, error) {
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil || len(pair.Certificate) == 0 {
+		return nil, "", "", fmt.Errorf("enrolled certificate/key pair is invalid: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil, "", "", fmt.Errorf("parse enrolled certificate: %w", err)
+	}
+	role, tenantID, _, err := proto.ParseClientCertSANs(leaf)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("enrolled certificate SANs are invalid: %w", err)
+	}
+	return leaf, role, tenantID, nil
+}
+
+func persistEnrollArtifacts(prep enrollPrepared, certPEM, keyPEM, caPEM []byte) (string, error) {
+	if err := httpclient.PersistCertPairAtomic(prep.certPath, prep.keyPath, certPEM, keyPEM); err != nil {
+		return "", err
+	}
+	if len(strings.TrimSpace(string(caPEM))) == 0 {
+		return "", nil
+	}
+	if err := config.WriteFileAtomic(prep.caPath, caPEM, 0600); err != nil {
+		return "", fmt.Errorf("write tunnel CA certificate: %w", err)
+	}
+	return prep.caPath, nil
+}
+
+func saveEnrollConfig(store *config.Store, wsURL, connectorID, hubCAPath, caCertPath string) error {
+	cfg, err := store.Load()
+	if err != nil {
+		return err
+	}
+	cfg.HubURL = wsURL
+	cfg.ConnectorID = connectorID
+	cfg.HubCACert = hubCAPath
+	cfg.CACertFile = caCertPath
+	return store.Save(cfg)
+}
+
+func writeEnrollResult(out io.Writer, format string, result TunnelEnrollResult) error {
+	if format == "json" {
+		return json.NewEncoder(out).Encode(result)
+	}
+	fmt.Fprintf(out, "✓ Enrolled wxnet tunnel certificate for profile %q\n", result.Profile)
+	fmt.Fprintf(out, "  Hub URL:      %s\n", result.HubURL)
 	if result.ConnectorID != "" {
-		fmt.Fprintf(opts.Out, "  Connector ID: %s\n", result.ConnectorID)
+		fmt.Fprintf(out, "  Connector ID: %s\n", result.ConnectorID)
 	}
 	if result.Role != "" {
-		fmt.Fprintf(opts.Out, "  Role:         %s\n", result.Role)
+		fmt.Fprintf(out, "  Role:         %s\n", result.Role)
 	}
 	if result.Serial != "" {
-		fmt.Fprintf(opts.Out, "  Serial:       %s\n", result.Serial)
+		fmt.Fprintf(out, "  Serial:       %s\n", result.Serial)
 	}
 	if result.ExpiresAt != "" {
-		fmt.Fprintf(opts.Out, "  Expires At:   %s\n", result.ExpiresAt)
+		fmt.Fprintf(out, "  Expires At:   %s\n", result.ExpiresAt)
 	}
-	fmt.Fprintf(opts.Out, "  Certificate:  %s\n", result.CertPath)
+	fmt.Fprintf(out, "  Certificate:  %s\n", result.CertPath)
 	return nil
 }
 
@@ -361,34 +403,8 @@ func RunTunnelStatus(ctx context.Context, opts TunnelStatusOptions) error {
 
 	if opts.HubURL != "" {
 		report.AuthMode = "ticket"
-		certPath, keyPath, _, pathErr := opts.Store.TunnelCertPaths()
-		if pathErr == nil {
-			if info, certErr := httpclient.InspectClientCert(certPath, keyPath); certErr == nil {
-				report.CertRole = info.Role
-				report.CertSerial = info.Leaf.SerialNumber.Text(16)
-				report.CertExpires = info.Leaf.NotAfter.UTC().Format(time.RFC3339)
-				report.CertExpired = info.Expired
-				if !info.Expired {
-					report.AuthMode = info.Role + " (mTLS)"
-				} else {
-					report.AuthMode = info.Role + " (expired - falling back to ticket)"
-				}
-			}
-		}
-
-		_, httpBaseURL, normErr := httpclient.NormalizeHubURL(opts.HubURL)
-		if normErr != nil {
-			report.HubStatus = "invalid hub_url: " + normErr.Error()
-		} else {
-			hubCAs, caErr := httpclient.LoadCAPool(opts.HubCACert, false)
-			if caErr != nil {
-				report.HubStatus = "ca error: " + caErr.Error()
-			} else {
-				reachable, status := probeHubHealth(ctx, httpBaseURL, hubCAs)
-				report.HubReachable = reachable
-				report.HubStatus = status
-			}
-		}
+		populateStatusCert(&report, opts.Store)
+		populateStatusHubHealth(ctx, &report, opts.HubURL, opts.HubCACert)
 	}
 
 	if opts.Format == "json" {
@@ -405,6 +421,40 @@ func RunTunnelStatus(ctx context.Context, opts TunnelStatusOptions) error {
 	}
 	fmt.Fprintf(tw, "HUB STATUS\t%s\n", report.HubStatus)
 	return tw.Flush()
+}
+
+func populateStatusCert(report *TunnelStatusReport, store *config.Store) {
+	certPath, keyPath, _, pathErr := store.TunnelCertPaths()
+	if pathErr != nil {
+		return
+	}
+	info, certErr := httpclient.InspectClientCert(certPath, keyPath)
+	if certErr != nil {
+		return
+	}
+	report.CertRole = info.Role
+	report.CertSerial = info.Leaf.SerialNumber.Text(16)
+	report.CertExpires = info.Leaf.NotAfter.UTC().Format(time.RFC3339)
+	report.CertExpired = info.Expired
+	if !info.Expired {
+		report.AuthMode = info.Role + " (mTLS)"
+	} else {
+		report.AuthMode = info.Role + " (expired - falling back to ticket)"
+	}
+}
+
+func populateStatusHubHealth(ctx context.Context, report *TunnelStatusReport, hubURL, hubCACert string) {
+	_, httpBaseURL, normErr := httpclient.NormalizeHubURL(hubURL)
+	if normErr != nil {
+		report.HubStatus = "invalid hub_url: " + normErr.Error()
+		return
+	}
+	hubCAs, caErr := httpclient.LoadCAPool(hubCACert, false)
+	if caErr != nil {
+		report.HubStatus = "ca error: " + caErr.Error()
+		return
+	}
+	report.HubReachable, report.HubStatus = probeHubHealth(ctx, httpBaseURL, hubCAs)
 }
 
 func probeHubHealth(ctx context.Context, httpBaseURL string, hubCAs *x509.CertPool) (bool, string) {
