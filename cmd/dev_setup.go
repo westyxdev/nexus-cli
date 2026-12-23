@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/westyxdev/nexus-cli/internal/api"
 	"github.com/westyxdev/nexus-cli/internal/clierror"
+	"github.com/westyxdev/nexus-cli/internal/config"
 	"github.com/westyxdev/nexus-cli/internal/devcreds"
 	"github.com/westyxdev/nexus-cli/internal/envbuild"
 	"github.com/westyxdev/nexus-cli/internal/nexusread"
@@ -53,10 +54,7 @@ var devSetupCmd = &cobra.Command{
 		// Read at each exchange, not here: the transport refreshes the login on
 		// the first API call, and a token read before it may already be expired.
 		oidcToken := func() string {
-			if cfg, err := env.Store.Load(); err == nil {
-				return cfg.Auth.AccessToken
-			}
-			return ""
+			return resolveDevSetupOIDCToken(env.Store)
 		}
 
 		return RunDevSetup(cmd.Context(), env, env.Client, DevSetupOptions{
@@ -826,4 +824,19 @@ func ensureIgnored(dir, pattern string) error {
 		return err
 	}
 	return fh.Close()
+}
+
+// resolveDevSetupOIDCToken returns the active bearer token for Developer WIF
+// exchange, honoring WESTYX_TOKEN bypass before the persisted profile token.
+func resolveDevSetupOIDCToken(store *config.Store) string {
+	if tok := strings.TrimSpace(os.Getenv("WESTYX_TOKEN")); tok != "" {
+		return tok
+	}
+	if store == nil {
+		return ""
+	}
+	if cfg, err := store.Load(); err == nil {
+		return cfg.Auth.AccessToken
+	}
+	return ""
 }
