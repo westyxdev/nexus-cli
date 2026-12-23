@@ -40,13 +40,22 @@ var logoutCmd = &cobra.Command{
 			return err
 		}
 		configDir := store.Dir()
-		ep, err := endpoint.Resolve(resolveEndpointOverride(cmd, store))
-		if err != nil {
-			return err
-		}
-		hc := &http.Client{Timeout: 10 * time.Second}
-		revoke := func(ctx context.Context, refreshToken string) error {
-			return auth.Revoke(ctx, hc, ep, refreshToken)
+		var revoke func(context.Context, string) error
+		bt, endpointOverride, _, _, _, _, btErr := newBaseTransportForStore(cmd.Context(), cmd, store)
+		if btErr != nil {
+			fmt.Fprintf(os.Stderr, "⚠ Could not initialize HTTP transport for server revocation (%v) - clearing local credentials.\n", btErr)
+		} else {
+			defer bt.Close() //nolint:errcheck
+			ep, epErr := endpoint.ResolveWithClient(endpointOverride, &http.Client{Transport: bt.RoundTripper()})
+			if epErr != nil {
+				fmt.Fprintf(os.Stderr, "⚠ Could not resolve endpoint for server revocation (%v) - clearing local credentials.\n", epErr)
+			} else {
+				bt.RegisterAuthHost(ep.KeycloakIssuer)
+				hc := &http.Client{Transport: bt.RoundTripper(), Timeout: 10 * time.Second}
+				revoke = func(ctx context.Context, refreshToken string) error {
+					return auth.Revoke(ctx, hc, ep, refreshToken)
+				}
+			}
 		}
 		return RunLogoutProfile(cmd.Context(), configDir, profileName, os.Stdout, quiet, revoke)
 	},

@@ -17,12 +17,35 @@ jobs:
     runs-on: [self-hosted, build]
     steps:
       - uses: actions/checkout@v7
+      - name: Download Go modules
+        env:
+          WXNET_READ_TOKEN: ${{ secrets.WXNET_READ_TOKEN }}
+        run: |
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v nexus-go-mod-cache:/go/pkg/mod \
+            -e GOTOOLCHAIN=auto \
+            -e GOPRIVATE=github.com/westyxdev/* \
+            -e GONOSUMDB=github.com/westyxdev/* \
+            -e GIT_TERMINAL_PROMPT=0 \
+            -e WXNET_READ_TOKEN \
+            docker.io/library/golang:1.26.12 \
+            sh -ec '
+              if [ -n "${WXNET_READ_TOKEN:-}" ]; then
+                (umask 077; printf "machine github.com\nlogin x-access-token\npassword %s\n" "$WXNET_READ_TOKEN" > "$HOME/.netrc")
+              fi
+              cp -a /src /tmp/work
+              cd /tmp/work
+              go mod download
+            '
       - name: Run golangci-lint
         run: |
           docker run --rm \
             -v "$PWD:/src:ro" \
             -v nexus-go-mod-cache:/go/pkg/mod \
             -e GOTOOLCHAIN=auto \
+            -e GOPRIVATE=github.com/westyxdev/* \
+            -e GONOSUMDB=github.com/westyxdev/* \
             docker.io/golangci/golangci-lint:v2.12.2 \
             sh -ec '
               cp -a /src /tmp/work
@@ -38,6 +61,8 @@ jobs:
             -v nexus-go-mod-cache:/go/pkg/mod \
             -v nexus-go-build-cache:/root/.cache/go-build \
             -e GOTOOLCHAIN=auto \
+            -e GOPRIVATE=github.com/westyxdev/* \
+            -e GONOSUMDB=github.com/westyxdev/* \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             docker.io/library/golang:1.26.12 \
@@ -72,6 +97,27 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: Download Go modules
+        env:
+          WXNET_READ_TOKEN: ${{ secrets.WXNET_READ_TOKEN }}
+        run: |
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v nexus-go-mod-cache:/go/pkg/mod \
+            -e GOTOOLCHAIN=auto \
+            -e GOPRIVATE=github.com/westyxdev/* \
+            -e GONOSUMDB=github.com/westyxdev/* \
+            -e GIT_TERMINAL_PROMPT=0 \
+            -e WXNET_READ_TOKEN \
+            docker.io/library/golang:1.26.12 \
+            sh -ec '
+              if [ -n "${WXNET_READ_TOKEN:-}" ]; then
+                (umask 077; printf "machine github.com\nlogin x-access-token\npassword %s\n" "$WXNET_READ_TOKEN" > "$HOME/.netrc")
+              fi
+              cp -a /src /tmp/work
+              cd /tmp/work
+              go mod download
+            '
       - name: Run goreleaser snapshot build
         run: |
           docker run --rm \
@@ -79,6 +125,8 @@ jobs:
             -v nexus-go-mod-cache:/go/pkg/mod \
             -v nexus-go-build-cache:/root/.cache/go-build \
             -e GOTOOLCHAIN=auto \
+            -e GOPRIVATE=github.com/westyxdev/* \
+            -e GONOSUMDB=github.com/westyxdev/* \
             --entrypoint "" \
             docker.io/goreleaser/goreleaser:latest \
             sh -ec '
@@ -141,6 +189,27 @@ jobs:
             echo "ERROR: Tag $TAG is not on origin/main. Refusing to release."
             exit 1
           fi
+      - name: Download Go modules
+        env:
+          WXNET_READ_TOKEN: ${{ secrets.WXNET_READ_TOKEN }}
+        run: |
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v nexus-go-mod-cache:/go/pkg/mod \
+            -e GOTOOLCHAIN=auto \
+            -e GOPRIVATE=github.com/westyxdev/* \
+            -e GONOSUMDB=github.com/westyxdev/* \
+            -e GIT_TERMINAL_PROMPT=0 \
+            -e WXNET_READ_TOKEN \
+            docker.io/library/golang:1.26.12 \
+            sh -ec '
+              if [ -n "${WXNET_READ_TOKEN:-}" ]; then
+                (umask 077; printf "machine github.com\nlogin x-access-token\npassword %s\n" "$WXNET_READ_TOKEN" > "$HOME/.netrc")
+              fi
+              cp -a /src /tmp/work
+              cd /tmp/work
+              go mod download
+            '
       - name: Build, sign, create GitHub Release, and update Homebrew tap
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -154,6 +223,8 @@ jobs:
             -v nexus-go-mod-cache:/go/pkg/mod \
             -v nexus-go-build-cache:/root/.cache/go-build \
             -e GOTOOLCHAIN=auto \
+            -e GOPRIVATE=github.com/westyxdev/* \
+            -e GONOSUMDB=github.com/westyxdev/* \
             -e GITHUB_TOKEN="$GITHUB_TOKEN" \
             -e HOMEBREW_TAP_TOKEN="$HOMEBREW_TAP_TOKEN" \
             -e GPG_PRIVATE_KEY="$GPG_PRIVATE_KEY" \

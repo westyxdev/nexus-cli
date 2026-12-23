@@ -26,9 +26,9 @@ const (
 	k8sAuthWIF    = "wif"
 	k8sAuthAPIKey = "api-key"
 
-	k8sAPIVersionESO     = "external-secrets.io/v1"
-	k8sPlaceholderAPIKey = "<replace-with-wxs-read-only-key>"
-	k8sAPIKeyComment     = "# Replace the placeholder below with a Nexus backend API key (wxs_ prefix; env-scope read-only recommended). Never commit real keys to Git.\n"
+	k8sAPIVersionESO                  = "external-secrets.io/v1"
+	k8sPlaceholderAPIKey              = "<replace-with-wxs-read-only-key>"
+	k8sAPIKeyComment                  = "# Replace the placeholder below with a Nexus backend API key (wxs_ prefix; env-scope read-only recommended). Never commit real keys to Git.\n"
 	k8sESOBridgeBaseURL               = "https://nexus-k8s-operator.nexus-system.svc:9443/v1/connections"
 	k8sESOBridgeCAConfig              = "nexus-eso-bridge-ca"
 	k8sESOBridgeCAKey                 = "ca.crt"

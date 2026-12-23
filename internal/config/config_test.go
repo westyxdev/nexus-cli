@@ -61,7 +61,11 @@ func TestLoadAfterSave_RoundTripsAllFields(t *testing.T) {
 			Tenant:  config.NamedRef{ID: "tenant-id", Name: "Acme"},
 			Project: config.NamedRef{ID: "project-id", Name: "backend"},
 		},
-		Endpoint: "https://custom.api.com",
+		Endpoint:    "https://custom.api.com",
+		HubURL:      "wss://wxnet.example.com/ws/client",
+		ConnectorID: "conn-123",
+		HubCACert:   "/etc/wxnet/hub-ca.pem",
+		CACertFile:  "/etc/wxnet/nexus-ca.pem",
 	}
 
 	if err := store.Save(want); err != nil {
@@ -93,6 +97,51 @@ func TestLoadAfterSave_RoundTripsAllFields(t *testing.T) {
 	}
 	if got.Endpoint != want.Endpoint {
 		t.Errorf("Endpoint = %q, want %q", got.Endpoint, want.Endpoint)
+	}
+	if got.HubURL != want.HubURL {
+		t.Errorf("HubURL = %q, want %q", got.HubURL, want.HubURL)
+	}
+	if got.ConnectorID != want.ConnectorID {
+		t.Errorf("ConnectorID = %q, want %q", got.ConnectorID, want.ConnectorID)
+	}
+	if got.HubCACert != want.HubCACert {
+		t.Errorf("HubCACert = %q, want %q", got.HubCACert, want.HubCACert)
+	}
+	if got.CACertFile != want.CACertFile {
+		t.Errorf("CACertFile = %q, want %q", got.CACertFile, want.CACertFile)
+	}
+}
+
+func TestProfileTunnelCertPathsAndAtomicWrite(t *testing.T) {
+	base := t.TempDir()
+	certPath, keyPath, caPath, err := config.ProfileTunnelCertPathsAt(base, "work")
+	if err != nil {
+		t.Fatalf("ProfileTunnelCertPathsAt: %v", err)
+	}
+	wantDir := filepath.Join(base, "profiles", "work")
+	if filepath.Dir(certPath) != wantDir || filepath.Dir(keyPath) != wantDir || filepath.Dir(caPath) != wantDir {
+		t.Fatalf("unexpected cert paths: %q %q %q", certPath, keyPath, caPath)
+	}
+	if _, _, _, err := config.ProfileTunnelCertPathsAt(base, "bad/name"); err == nil {
+		t.Fatal("expected invalid profile name to be rejected")
+	}
+
+	if err := config.WriteFileAtomic(keyPath, []byte("secret-key"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic: %v", err)
+	}
+	dirInfo, err := os.Stat(wantDir)
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+	if mode := dirInfo.Mode().Perm(); mode != 0700 {
+		t.Errorf("dir mode = %o, want 0700", mode)
+	}
+	fileInfo, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("stat file: %v", err)
+	}
+	if mode := fileInfo.Mode().Perm(); mode != 0600 {
+		t.Errorf("file mode = %o, want 0600", mode)
 	}
 }
 

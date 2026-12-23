@@ -85,12 +85,18 @@ func stdinIsTTY() bool {
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
-// PKCEFlow performs Authorization Code + PKCE (RFC 7636 + RFC 8252).
+// PKCEFlow performs Authorization Code + PKCE using http.DefaultClient.
+func PKCEFlow(ctx context.Context, ep endpoint.Config, openURL func(string) error) (*Tokens, error) {
+	return PKCEFlowWithClient(ctx, ep, openURL, nil)
+}
+
+// PKCEFlowWithClient performs Authorization Code + PKCE (RFC 7636 + RFC 8252)
+// using hc (when non-nil) for token exchange.
 //
 // openURL is called with the browser authorization URL. Pass nil to use the
 // default system browser opener. Tests pass a custom function to simulate the
 // browser redirect.
-func PKCEFlow(ctx context.Context, ep endpoint.Config, openURL func(string) error) (*Tokens, error) {
+func PKCEFlowWithClient(ctx context.Context, ep endpoint.Config, openURL func(string) error, hc *http.Client) (*Tokens, error) {
 	// 1. Generate PKCE verifier + challenge.
 	verifier, err := generateVerifier()
 	if err != nil {
@@ -173,7 +179,7 @@ func PKCEFlow(ctx context.Context, ep endpoint.Config, openURL func(string) erro
 	}
 
 	// 7. Exchange code for tokens.
-	return exchangeCode(ctx, ep, result.code, verifier, redirectURI)
+	return exchangeCode(ctx, hc, ep, result.code, verifier, redirectURI)
 }
 
 // --- helpers ---
@@ -219,7 +225,10 @@ type tokenResponse struct {
 	IDToken      string `json:"id_token"`
 }
 
-func exchangeCode(ctx context.Context, ep endpoint.Config, code, verifier, redirectURI string) (*Tokens, error) {
+func exchangeCode(ctx context.Context, hc *http.Client, ep endpoint.Config, code, verifier, redirectURI string) (*Tokens, error) {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
 	tokenURL := ep.KeycloakIssuer + tokenEndpointPath
 	body := url.Values{
 		formGrantType:   {"authorization_code"},
@@ -235,7 +244,7 @@ func exchangeCode(ctx context.Context, ep endpoint.Config, code, verifier, redir
 	}
 	req.Header.Set(headerContentType, mimeFormURLEncoded)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("token exchange: %w", err)
 	}
@@ -259,11 +268,19 @@ func exchangeCode(ctx context.Context, ep endpoint.Config, code, verifier, redir
 	}, nil
 }
 
-// DeviceFlow performs RFC 8628 Device Authorization Grant.
+// DeviceFlow performs RFC 8628 Device Authorization Grant using http.DefaultClient.
+func DeviceFlow(ctx context.Context, ep endpoint.Config, out io.Writer, pollOverride ...time.Duration) (*Tokens, error) {
+	return DeviceFlowWithClient(ctx, ep, out, nil, pollOverride...)
+}
+
+// DeviceFlowWithClient performs RFC 8628 Device Authorization Grant using hc (when non-nil).
 // It prints the verification URI, user code, and a waiting message to out,
 // then polls the token endpoint until success, expiry, or cancellation.
 // pollOverride, if non-zero, caps the polling interval (tests pass time.Millisecond).
-func DeviceFlow(ctx context.Context, ep endpoint.Config, out io.Writer, pollOverride ...time.Duration) (*Tokens, error) {
+func DeviceFlowWithClient(ctx context.Context, ep endpoint.Config, out io.Writer, hc *http.Client, pollOverride ...time.Duration) (*Tokens, error) {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
 	deviceURL := ep.KeycloakIssuer + "/protocol/openid-connect/auth/device"
 	body := url.Values{
 		formClientID: {ep.OAuthClientID},
@@ -275,7 +292,7 @@ func DeviceFlow(ctx context.Context, ep endpoint.Config, out io.Writer, pollOver
 	}
 	req.Header.Set(headerContentType, mimeFormURLEncoded)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("device auth request: %w", err)
 	}
@@ -309,7 +326,7 @@ func DeviceFlow(ctx context.Context, ep endpoint.Config, out io.Writer, pollOver
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	return deviceFlowPoll(ctx, ep, out, sigCh, dar.DeviceCode, pollInterval, deadline)
+	return deviceFlowPoll(ctx, hc, ep, out, sigCh, dar.DeviceCode, pollInterval, deadline)
 }
 
 // deviceFlowPoll polls the token endpoint until the user authorizes the device,
@@ -318,6 +335,7 @@ func DeviceFlow(ctx context.Context, ep endpoint.Config, out io.Writer, pollOver
 // grows on a slow_down response.
 func deviceFlowPoll(
 	ctx context.Context,
+	hc *http.Client,
 	ep endpoint.Config,
 	out io.Writer,
 	sigCh <-chan os.Signal,
@@ -342,7 +360,7 @@ func deviceFlowPoll(
 			return nil, clierror.ErrAuth("✗ Device code expired. Run 'westyx login' to start over.")
 		}
 
-		tok, err := pollDeviceToken(ctx, tokenURL, ep.OAuthClientID, deviceCode)
+		tok, err := pollDeviceToken(ctx, hc, tokenURL, ep.OAuthClientID, deviceCode)
 		if err != nil {
 			networkErrCount++
 			if networkErrCount >= 3 {
@@ -390,7 +408,10 @@ type pollResult struct {
 	oauthErr string
 }
 
-func pollDeviceToken(ctx context.Context, tokenURL, clientID, deviceCode string) (*pollResult, error) {
+func pollDeviceToken(ctx context.Context, hc *http.Client, tokenURL, clientID, deviceCode string) (*pollResult, error) {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
 	body := url.Values{
 		formGrantType: {"urn:ietf:params:oauth:grant-type:device_code"},
 		formClientID:  {clientID},
@@ -402,7 +423,7 @@ func pollDeviceToken(ctx context.Context, tokenURL, clientID, deviceCode string)
 	}
 	req.Header.Set(headerContentType, mimeFormURLEncoded)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err // caller counts network errors
 	}
@@ -423,7 +444,14 @@ func pollDeviceToken(ctx context.Context, tokenURL, clientID, deviceCode string)
 	return &pollResult{tokenResponse: tr}, nil
 }
 
-// NewTransport returns an http.RoundTripper for authenticated Nexus API calls.
+// NewTransport returns an http.RoundTripper for authenticated Nexus API calls
+// backed by http.DefaultTransport.
+func NewTransport(store *config.Store, ep endpoint.Config) http.RoundTripper {
+	return NewTransportWithBase(store, ep, http.DefaultTransport)
+}
+
+// NewTransportWithBase returns an http.RoundTripper for authenticated Nexus API
+// calls backed by base (falling back to http.DefaultTransport if nil).
 //
 // If WESTYX_TOKEN is set at construction time, returns a bypass transport that
 // injects that token verbatim and never reads or writes the config store.
@@ -432,20 +460,30 @@ func pollDeviceToken(ctx context.Context, tokenURL, clientID, deviceCode string)
 // whether the stored access token expires within 60 seconds, refreshes if so
 // (persisting the rotated refresh token immediately), then attaches the
 // Authorization header.
-func NewTransport(store *config.Store, ep endpoint.Config) http.RoundTripper {
-	if tok := os.Getenv("WESTYX_TOKEN"); tok != "" {
-		return &bypassTransport{token: tok}
+func NewTransportWithBase(store *config.Store, ep endpoint.Config, base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
 	}
-	return &refreshTransport{store: store, ep: ep, base: http.DefaultTransport}
+	if tok := os.Getenv("WESTYX_TOKEN"); tok != "" {
+		return &bypassTransport{token: tok, base: base}
+	}
+	return &refreshTransport{store: store, ep: ep, base: base}
 }
 
 // bypassTransport injects WESTYX_TOKEN as the bearer token.
-type bypassTransport struct{ token string }
+type bypassTransport struct {
+	token string
+	base  http.RoundTripper
+}
 
 func (t *bypassTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	r := req.Clone(req.Context())
 	r.Header.Set("Authorization", "Bearer "+t.token)
-	return http.DefaultTransport.RoundTrip(r)
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(r)
 }
 
 // refreshTransport eagerly refreshes tokens before each request.
@@ -487,7 +525,7 @@ func (t *refreshTransport) refresh(ctx context.Context, cfg *config.Config) (*co
 	}
 	req.Header.Set(headerContentType, mimeFormURLEncoded)
 
-	resp, err := http.DefaultTransport.RoundTrip(req)
+	resp, err := t.base.RoundTrip(req)
 	if err != nil {
 		return nil, clierror.ErrAuth("Your session has expired or been revoked. Run 'westyx login' to authenticate.")
 	}

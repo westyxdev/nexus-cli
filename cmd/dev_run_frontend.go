@@ -2,39 +2,101 @@ package cmd
 
 import (
 	"cmp"
+	"context"
+	"crypto/tls"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/westyxdev/nexus-cli/internal/devbroker"
 	"github.com/westyxdev/nexus-cli/internal/devcreds"
+	"github.com/westyxdev/nexus-cli/internal/httpclient"
 	"github.com/westyxdev/nexus-cli/internal/projectdetect"
 	"github.com/westyxdev/nexus-cli/internal/runner"
+	"github.com/westyxdev/wxnet/pkg/proto"
 )
 
 // devBrokerEnv carries the session broker's URL, secret included, to the dev server's proxy.
 const devBrokerEnv = "WESTYX_DEV_BROKER"
 
 // devRunBroker starts the session broker for a frontend target, or returns nil for any other.
-func devRunBroker(env *Env, target devRunTarget) (*devbroker.Broker, error) {
+// When hub_url is active, it attaches a dedicated tunnel upstream transport and returns a
+// cleanup function that closes the broker before closing the underlying tunnel client.
+func devRunBroker(ctx context.Context, env *Env, target devRunTarget) (*devbroker.Broker, func(), error) {
 	if target.Endpoint == "" || !devRunIsFrontend(env, target) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if file := devRunProxyMissing(env.CWD); file != "" {
 		fmt.Fprintf(env.Err, "⚠ %s has no /__westyx proxy - the browser SDK cannot reach its session; run 'westyx dev setup'\n", file)
 	}
-	broker, err := devbroker.Start(target.Name, target.Endpoint, func() ([]devcreds.Entry, error) {
-		entries, err := devcreds.Load(env.CredsDir)
+
+	var tunnelUpstream *http.Transport
+	var closeTunnel func()
+	targetHost := httpclient.HostFromURL(target.Endpoint)
+	if strings.TrimSpace(env.HubURL) != "" && targetHost != "" && !httpclient.IsLoopbackHost(targetHost) {
+		rootCAs, err := httpclient.LoadCAPool(env.CACertFile, true)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return devcreds.FilterByProfile(entries, env.Profile), nil
-	}, time.Now)
-	if err != nil {
-		return nil, fmt.Errorf("start the dev session broker: %w", err)
+		client, closeClient, err := startDevRunTunnelClient(ctx, env)
+		if err != nil {
+			if target.FromCredential {
+				fmt.Fprintf(env.Err, "⚠ Could not start wxnet tunnel (%v) - running dev broker without tunnel proxy in offline mode\n", err)
+			} else {
+				return nil, nil, err
+			}
+		} else {
+			tunnelUpstream = &http.Transport{
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS13,
+					RootCAs:    rootCAs,
+				},
+				DialContext: func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+					host := addr
+					if h, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+						host = h
+					}
+					return client.DialTunnel(dialCtx, proto.ChannelData, host)
+				},
+			}
+			closeTunnel = func() {
+				tunnelUpstream.CloseIdleConnections()
+				closeClient()
+			}
+		}
 	}
-	return broker, nil
+
+	broker, err := devbroker.StartWithOptions(devbroker.Options{
+		ServiceName: target.Name,
+		Endpoint:    target.Endpoint,
+		Lookup: func() ([]devcreds.Entry, error) {
+			entries, err := devcreds.Load(env.CredsDir)
+			if err != nil {
+				return nil, err
+			}
+			return devcreds.FilterByProfile(entries, env.Profile), nil
+		},
+		Now:            time.Now,
+		TunnelUpstream: tunnelUpstream,
+	})
+	if err != nil {
+		if closeTunnel != nil {
+			closeTunnel()
+		}
+		return nil, nil, fmt.Errorf("start the dev session broker: %w", err)
+	}
+	cleanup := func() {
+		// Always close broker (canceling active SSE streams) before closing tunnelclient.
+		_ = broker.Close()
+		if closeTunnel != nil {
+			closeTunnel()
+		}
+	}
+	return broker, cleanup, nil
 }
 
 // devRunSupervisor is the injected runFn, or runner.RunScript.

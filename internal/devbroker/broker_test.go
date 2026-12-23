@@ -1,11 +1,14 @@
 package devbroker_test
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -141,4 +144,124 @@ func TestBroker_UnreadableCredentialsAreAServerError(t *testing.T) {
 	resp, body := get(t, http.MethodGet, b.URL()+"/__westyx/session")
 	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 	assert.JSONEq(t, `{"error":"developer_credentials_unreadable","message":"permission denied"}`, body)
+}
+
+func TestBroker_TunnelProxyAllowlistOriginsHeadersAndSSE(t *testing.T) {
+	var seenHost, seenOrigin, seenCookie, seenReferer string
+	sseReady := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHost = r.Host
+		seenOrigin = r.Header.Get("Origin")
+		seenCookie = r.Header.Get("Cookie")
+		seenReferer = r.Header.Get("Referer")
+		switch r.URL.Path {
+		case "/v1/sync":
+			w.Header().Set("ETag", `"v1"`)
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		case "/v1/flags/evaluate-ab":
+			w.Header().Set("Retry-After", "5")
+			_, _ = io.WriteString(w, `{"variant":"A"}`)
+		case "/v1/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			_, _ = io.WriteString(w, "data: hello\n\n")
+			flusher.Flush()
+			close(sseReady)
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	b, err := devbroker.StartWithOptions(devbroker.Options{
+		ServiceName: "web",
+		Endpoint:    upstream.URL,
+		Lookup: func() ([]devcreds.Entry, error) {
+			return []devcreds.Entry{{ServiceName: "web", Endpoint: upstream.URL, Token: "sess-t", ExpiresAt: now.Add(time.Hour)}}, nil
+		},
+		Now:            func() time.Time { return now },
+		TunnelUpstream: tr,
+	})
+	require.NoError(t, err)
+	defer b.Close() //nolint:errcheck
+
+	// Session returns relative /__westyx/api without exposing broker secret.
+	secret := b.URL()[strings.LastIndex(b.URL(), "/")+1:]
+	resp, body := get(t, http.MethodGet, b.URL()+"/__westyx/session")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.NotContains(t, body, secret)
+	var sess map[string]string
+	require.NoError(t, json.Unmarshal([]byte(body), &sess))
+	assert.Equal(t, "/__westyx/api", sess["endpoint"])
+
+	// GET /v1/sync succeeds with loopback Origin, strips Origin/Cookie/Referer, preserves Host and headers.
+	req, _ := http.NewRequest(http.MethodGet, b.URL()+"/__westyx/api/v1/sync", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:5173")
+	req.Header.Set("Cookie", "sid=1")
+	req.Header.Set("Referer", "http://127.0.0.1:5173/app")
+	syncResp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	_ = syncResp.Body.Close()
+	assert.Equal(t, http.StatusOK, syncResp.StatusCode)
+	assert.Equal(t, "no-store", syncResp.Header.Get("Cache-Control"))
+	assert.Equal(t, "ETag, Retry-After", syncResp.Header.Get("Access-Control-Expose-Headers"))
+	assert.Equal(t, strings.TrimPrefix(upstream.URL, "http://"), seenHost)
+	assert.Empty(t, seenOrigin)
+	assert.Empty(t, seenCookie)
+	assert.Empty(t, seenReferer)
+
+	// POST /v1/flags/evaluate-ab succeeds.
+	postResp, err := http.Post(b.URL()+"/__westyx/api/v1/flags/evaluate-ab", "application/json", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	_ = postResp.Body.Close()
+	assert.Equal(t, http.StatusOK, postResp.StatusCode)
+	assert.Equal(t, "ETag, Retry-After", postResp.Header.Get("Access-Control-Expose-Headers"))
+
+	// Disallowed paths, wrong methods, and encoded RawPath return bare 404.
+	for _, tc := range []struct{ method, url string }{
+		{http.MethodGet, b.URL() + "/__westyx/api/v1/admin/tenants"},
+		{http.MethodGet, b.URL() + "/__westyx/api/v1/secrets"},
+		{http.MethodPost, b.URL() + "/__westyx/api/v1/sync"},
+		{http.MethodGet, b.URL() + "/__westyx/api/v1/flags/evaluate-ab"},
+		{http.MethodGet, b.URL() + "/__westyx/api/v1%2Fsync"},
+	} {
+		r, body := get(t, tc.method, tc.url)
+		assert.Equal(t, http.StatusNotFound, r.StatusCode, tc.method+" "+tc.url)
+		assert.Empty(t, body)
+	}
+
+	// Non-loopback or malformed Origins return 403.
+	for _, badOrigin := range []string{
+		"https://evil.example.com",
+		"http://localhost:5173/path",
+		"http://user@127.0.0.1:5173",
+		"http://localhost:5173?q=1",
+		"ftp://localhost:5173",
+	} {
+		badReq, _ := http.NewRequest(http.MethodGet, b.URL()+"/__westyx/api/v1/sync", nil)
+		badReq.Header.Set("Origin", badOrigin)
+		badResp, err := http.DefaultClient.Do(badReq)
+		require.NoError(t, err)
+		_ = badResp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, badResp.StatusCode, badOrigin)
+	}
+
+	// SSE streams immediately with X-Accel-Buffering: no, and Close() terminates it without a 2s hang.
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, b.URL()+"/__westyx/api/v1/stream", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	require.NoError(t, err)
+	defer sseResp.Body.Close() //nolint:errcheck
+	assert.Equal(t, "no", sseResp.Header.Get("X-Accel-Buffering"))
+	line, err := bufio.NewReader(sseResp.Body).ReadString('\n')
+	require.NoError(t, err)
+	assert.Equal(t, "data: hello\n", line)
+	<-sseReady
+
+	startClose := time.Now()
+	require.NoError(t, b.Close())
+	assert.Less(t, time.Since(startClose), 500*time.Millisecond, "Close must cancel active SSE streams immediately")
 }

@@ -3,10 +3,13 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"path/filepath"
 	"text/tabwriter"
 	"time"
 
@@ -62,13 +65,22 @@ var profileDeleteCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		ep, err := endpoint.Resolve(resolveEndpointOverride(cmd, targetStore))
-		if err != nil {
-			return err
-		}
-		hc := &http.Client{Timeout: 10 * time.Second}
-		revoke := func(ctx context.Context, refreshToken string) error {
-			return auth.Revoke(ctx, hc, ep, refreshToken)
+		var revoke func(context.Context, string) error
+		bt, endpointOverride, _, _, _, _, btErr := newBaseTransportForStore(cmd.Context(), cmd, targetStore)
+		if btErr != nil {
+			fmt.Fprintf(os.Stderr, "⚠ Could not initialize HTTP transport for server revocation (%v) - deleting local profile.\n", btErr)
+		} else {
+			defer bt.Close() //nolint:errcheck
+			ep, epErr := endpoint.ResolveWithClient(endpointOverride, &http.Client{Transport: bt.RoundTripper()})
+			if epErr != nil {
+				fmt.Fprintf(os.Stderr, "⚠ Could not resolve endpoint for server revocation (%v) - deleting local profile.\n", epErr)
+			} else {
+				bt.RegisterAuthHost(ep.KeycloakIssuer)
+				hc := &http.Client{Transport: bt.RoundTripper(), Timeout: 10 * time.Second}
+				revoke = func(ctx context.Context, refreshToken string) error {
+					return auth.Revoke(ctx, hc, ep, refreshToken)
+				}
+			}
 		}
 		quiet, _ := cmd.Flags().GetBool("quiet")
 		return RunProfileDeleteWithRevoke(cmd.Context(), targetStore.Dir(), args[0], os.Stdout, quiet, revoke)
@@ -200,6 +212,9 @@ func RunProfileDeleteWithRevoke(ctx context.Context, configDir, name string, out
 	if err := clearProfileDevCreds(configDir, name); err != nil {
 		return err
 	}
+	if err := removeProfileTunnelFiles(configDir, name); err != nil {
+		return err
+	}
 	activeAfter, _ := rootStore.ActiveProfile()
 
 	if revokeErr != nil {
@@ -211,6 +226,30 @@ func RunProfileDeleteWithRevoke(ctx context.Context, configDir, name string, out
 		} else {
 			fmt.Fprintf(out, "✓ Deleted profile %q.\n", name)
 		}
+	}
+	return nil
+}
+
+func removeProfileTunnelFiles(configDir, profile string) error {
+	certPath, keyPath, caPath, err := config.ProfileTunnelCertPathsAt(configDir, profile)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(certPath)
+	for _, p := range []string{
+		certPath,
+		keyPath,
+		caPath,
+		filepath.Join(dir, "client.pem"),
+		filepath.Join(dir, ".rotate.lock"),
+	} {
+		if rmErr := os.Remove(p); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			return fmt.Errorf("remove tunnel file %s: %w", p, rmErr)
+		}
+	}
+	if rmErr := os.Remove(dir); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+		// Leave non-empty directories (e.g. user-placed files) untouched.
+		return nil
 	}
 	return nil
 }

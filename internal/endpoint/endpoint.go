@@ -36,12 +36,16 @@ func ResolveAPIBase(override string) string {
 	return defaultAPIBase
 }
 
-// Resolve returns the endpoint configuration. When override is non-empty, it
-// replaces APIBase and queries GET <APIBase>/v1/version to discover the
-// server's KeycloakIssuer and OAuthClientID (falling back to built-in defaults
-// if the server is unreachable or omits those fields). WESTYX_KEYCLOAK_ISSUER
-// and WESTYX_OAUTH_CLIENT_ID explicitly override the resolved OAuth settings.
+// Resolve returns the endpoint configuration using a default HTTP client.
 func Resolve(override string) (Config, error) {
+	return ResolveWithClient(override, nil)
+}
+
+// ResolveWithClient returns the endpoint configuration, using hc (when non-nil)
+// to query GET <APIBase>/v1/version so custom Root CAs and wxnet tunnels apply.
+// WESTYX_KEYCLOAK_ISSUER and WESTYX_OAUTH_CLIENT_ID explicitly override the
+// resolved OAuth settings.
+func ResolveWithClient(override string, hc *http.Client) (Config, error) {
 	cfg := Config{
 		APIBase:        ResolveAPIBase(override),
 		KeycloakIssuer: defaultKeycloakIssuer,
@@ -51,7 +55,7 @@ func Resolve(override string) (Config, error) {
 		if strings.Contains(cfg.APIBase, ".westyx.cloud") {
 			cfg.KeycloakIssuer = devKeycloakIssuer
 		}
-		if iss, cid := discoverAuth(cfg.APIBase); iss != "" {
+		if iss, cid := discoverAuth(cfg.APIBase, hc); iss != "" {
 			cfg.KeycloakIssuer = iss
 			if cid != "" {
 				cfg.OAuthClientID = cid
@@ -67,8 +71,11 @@ func Resolve(override string) (Config, error) {
 	return cfg, nil
 }
 
-func discoverAuth(apiBase string) (issuer, clientID string) {
+func discoverAuth(apiBase string, base *http.Client) (issuer, clientID string) {
 	hc := &http.Client{Timeout: discoveryTimeout}
+	if base != nil {
+		hc.Transport = base.Transport
+	}
 	resp, err := hc.Get(apiBase + "/v1/version")
 	if err != nil {
 		return "", ""

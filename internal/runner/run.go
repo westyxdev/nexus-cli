@@ -15,7 +15,7 @@ import (
 // A non-zero exit is returned as clierror.ChildExit with the child's code; a child killed by
 // signal n exits 128+n.
 func RunScript(baseEnv, extraEnv []string, command string) error {
-	return runCmd(shellCommand(command), baseEnv, extraEnv)
+	return runCmd(shellCommand(command), baseEnv, extraEnv, false)
 }
 
 // RunArgs starts argv[0] with argv[1:] directly via exec.CommandContext without
@@ -26,17 +26,18 @@ func RunArgs(ctx context.Context, baseEnv, extraEnv, argv []string) error {
 	}
 	// The caller's own command after `--`, executed directly without sh -c.
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
-	return runCmd(cmd, baseEnv, extraEnv)
+	return runCmd(cmd, baseEnv, extraEnv, true)
 }
 
-func runCmd(cmd *exec.Cmd, baseEnv, extraEnv []string) error {
+func runCmd(cmd *exec.Cmd, baseEnv, extraEnv []string, hasCtx bool) error {
 	cmd.Env = make([]string, 0, len(baseEnv)+len(extraEnv))
 	cmd.Env = append(append(cmd.Env, baseEnv...), extraEnv...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	usePgid := configureProcessGroup(cmd, hasCtx)
 
 	// Registered before Start, so a signal arriving in between is forwarded, not fatal to us.
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(sigCh, forwardedSignals()...)
 	defer signal.Stop(sigCh)
 
 	if err := cmd.Start(); err != nil {
@@ -47,7 +48,7 @@ func runCmd(cmd *exec.Cmd, baseEnv, extraEnv []string) error {
 	for {
 		select {
 		case sig := <-sigCh:
-			_ = cmd.Process.Signal(sig)
+			_ = signalChild(cmd, sig, usePgid)
 		case err := <-waited:
 			return childResult(err)
 		}
