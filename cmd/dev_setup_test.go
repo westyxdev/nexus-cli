@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/westyxdev/nexus-cli/internal/api"
 	"github.com/westyxdev/nexus-cli/internal/clierror"
+	"github.com/westyxdev/nexus-cli/internal/config"
 	"github.com/westyxdev/nexus-cli/internal/devcreds"
 	"github.com/westyxdev/nexus-cli/internal/projectconfig"
 )
@@ -1025,4 +1026,27 @@ func TestRunDevSetup_ServiceFlagOnEmptyWorkspaceWxLeavesItAlone(t *testing.T) {
 	got, err := os.ReadFile(wxPath)
 	require.NoError(t, err)
 	assert.Equal(t, "# hand-written\n", string(got))
+}
+
+func TestResolveDevSetupOIDCToken(t *testing.T) {
+	store, err := config.OpenAt(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, store.Save(&config.Config{
+		Auth: config.AuthConfig{AccessToken: "profile-tok"},
+	}))
+
+	t.Run("falls back to profile access token when WESTYX_TOKEN is unset", func(t *testing.T) {
+		t.Setenv("WESTYX_TOKEN", "")
+		assert.Equal(t, "profile-tok", resolveDevSetupOIDCToken(store))
+	})
+
+	t.Run("prefers WESTYX_TOKEN bypass over profile token", func(t *testing.T) {
+		t.Setenv("WESTYX_TOKEN", "env-bypass-tok")
+		assert.Equal(t, "env-bypass-tok", resolveDevSetupOIDCToken(store))
+	})
+
+	t.Run("returns WESTYX_TOKEN even with nil store", func(t *testing.T) {
+		t.Setenv("WESTYX_TOKEN", "env-only-tok")
+		assert.Equal(t, "env-only-tok", resolveDevSetupOIDCToken(nil))
+	})
 }
