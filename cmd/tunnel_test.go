@@ -41,7 +41,8 @@ func TestTunnelEnrollAndStatus(t *testing.T) {
 	}
 
 	const tenantID = "11111111-1111-1111-1111-111111111111"
-	hub := startTestEnrollHub(t, caCert, srvCert, caKey, caPEM, secret, tenantID)
+	enrollSrv := testEnrollServer{caCert: caCert, caKey: caKey, caPEM: caPEM, secret: secret, tenantID: tenantID}
+	hub := enrollSrv.start(t, srvCert)
 	defer hub.Close()
 
 	store, err := config.OpenAtProfile(filepath.Join(dir, "cfg"), "prod")
@@ -174,12 +175,20 @@ func makeTestServerCert(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.Pri
 	return cert
 }
 
-func startTestEnrollHub(t *testing.T, caCert *x509.Certificate, srvCert tls.Certificate, caKey *ecdsa.PrivateKey, caPEM []byte, secret, tenantID string) *httptest.Server {
+type testEnrollServer struct {
+	caCert   *x509.Certificate
+	caKey    *ecdsa.PrivateKey
+	caPEM    []byte
+	secret   string
+	tenantID string
+}
+
+func (s testEnrollServer) start(t *testing.T, srvCert tls.Certificate) *httptest.Server {
 	t.Helper()
 	hub := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/enroll":
-			handleTestEnroll(t, w, r, caCert, caKey, caPEM, secret, tenantID)
+			s.handleEnroll(t, w, r)
 		case "/healthz":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("ok"))
@@ -192,23 +201,23 @@ func startTestEnrollHub(t *testing.T, caCert *x509.Certificate, srvCert tls.Cert
 	return hub
 }
 
-func handleTestEnroll(t *testing.T, w http.ResponseWriter, r *http.Request, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, caPEM []byte, secret, tenantID string) {
+func (s testEnrollServer) handleEnroll(t *testing.T, w http.ResponseWriter, r *http.Request) {
 	t.Helper()
 	var req proto.EnrollRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	wantHMAC := proto.ComputeEnrollHMAC(secret, req.TokenID, req.ConnectorID, req.TimestampUnix, req.CSRPEM)
+	wantHMAC := proto.ComputeEnrollHMAC(s.secret, req.TokenID, req.ConnectorID, req.TimestampUnix, req.CSRPEM)
 	if req.HMACSHA256B64 != wantHMAC {
 		http.Error(w, "invalid hmac", http.StatusUnauthorized)
 		return
 	}
-	issuedCertPEM := signTestCSR(t, req.CSRPEM, caCert, caKey, proto.RoleAdminCLI, tenantID, []string{"*"})
+	issuedCertPEM := signTestCSR(t, req.CSRPEM, s.caCert, s.caKey, proto.RoleAdminCLI, s.tenantID, []string{"*"})
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(proto.EnrollResponse{
 		CertPEM:   string(issuedCertPEM),
-		CACertPEM: string(caPEM),
+		CACertPEM: string(s.caPEM),
 		Serial:    "abc",
 	})
 }
