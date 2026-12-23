@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/westyxdev/nexus-cli/internal/ciwif"
+	"github.com/westyxdev/nexus-cli/internal/config"
+	"github.com/westyxdev/nexus-cli/internal/httpclient"
 	"github.com/westyxdev/nexus-cli/internal/httpdebug"
 )
 
@@ -26,42 +29,76 @@ func resolveResourceClient(cmd *cobra.Command) (*Env, ResourceAPI, ResourceDelet
 	return env, env.Client, env.Client, nil
 }
 
-func newCIWIFResourceEnv(cmd *cobra.Command, serviceURL string) (*Env, ResourceAPI, ResourceDeleter, error) {
+func newCIWIFClients(ctx context.Context, cmd *cobra.Command) (directHC, nexusHC *http.Client, bt *httpclient.BaseTransport, err error) {
 	debug, _ := cmd.Flags().GetBool("debug")
-	rt := http.DefaultTransport
+	directRT := http.DefaultTransport
 	if httpdebug.Enabled(debug) {
-		rt = &httpdebug.Transport{Inner: rt, Out: os.Stderr}
+		directRT = &httpdebug.Transport{Inner: directRT, Out: os.Stderr}
 	}
-	hc := &http.Client{Transport: rt, Timeout: 30 * time.Second}
+	// Keep cloud/CI OIDC token detection on a direct, untunneled HTTP client.
+	directHC = &http.Client{Transport: directRT, Timeout: 30 * time.Second}
+
+	var store *config.Store
+	if profile, pErr := resolveProfile(cmd); pErr == nil {
+		if opened, oErr := config.OpenProfile(profile); oErr == nil {
+			store = opened
+		}
+	}
+	bt, _, _, _, _, _, err = newBaseTransportForStore(ctx, cmd, store)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if bt.HasHubURL() && !bt.HasWorkloadCert() {
+		_ = bt.Close()
+		return nil, nil, nil, errors.New("CI/CD WIF over wxnet requires an enrolled Tier 2 workload certificate (run 'westyx tunnel enroll')")
+	}
+	nexusRT := bt.RoundTripper()
+	if httpdebug.Enabled(debug) {
+		nexusRT = &httpdebug.Transport{Inner: nexusRT, Out: os.Stderr}
+	}
+	nexusHC = &http.Client{Transport: nexusRT, Timeout: 30 * time.Second}
+	return directHC, nexusHC, bt, nil
+}
+
+func newCIWIFResourceEnv(cmd *cobra.Command, serviceURL string) (*Env, ResourceAPI, ResourceDeleter, error) {
+	directHC, nexusHC, bt, err := newCIWIFClients(cmd.Context(), cmd)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 
 	var sc *ciwif.ServiceClient
 	if apiKey := strings.TrimSpace(os.Getenv("WESTYX_API_KEY")); apiKey != "" {
 		validatedURL, err := ciwif.ValidateServiceURL(serviceURL)
 		if err != nil {
+			_ = bt.Close()
 			return nil, nil, nil, err
 		}
-		sc = ciwif.NewAPIKeyServiceClient(validatedURL, apiKey, hc)
+		sc = ciwif.NewAPIKeyServiceClient(validatedURL, apiKey, nexusHC)
 	} else {
-		oidcToken, _, err := ciwif.DetectOIDCToken(cmd.Context(), hc, "", nil)
+		oidcToken, _, err := ciwif.DetectOIDCToken(cmd.Context(), directHC, "", nil)
 		if err != nil {
+			_ = bt.Close()
 			return nil, nil, nil, err
 		}
-		res, err := ciwif.ExchangeToken(cmd.Context(), hc, serviceURL, oidcToken)
+		res, err := ciwif.ExchangeToken(cmd.Context(), nexusHC, serviceURL, oidcToken)
 		if err != nil {
+			_ = bt.Close()
 			return nil, nil, nil, err
 		}
-		sc = ciwif.NewServiceClient(serviceURL, res, hc)
+		sc = ciwif.NewServiceClient(serviceURL, res, nexusHC)
 	}
 	sc.SetVersion(rootCmd.Version)
+	setActiveBaseTransport(bt)
 
 	format, _ := cmd.Flags().GetString("format")
 	quiet, _ := cmd.Flags().GetBool("quiet")
 	env := &Env{
-		ProjectID: "wif-project",
-		Format:    format,
-		Quiet:     quiet,
-		Out:       os.Stdout,
-		Err:       os.Stderr,
+		ProjectID:     "wif-project",
+		Format:        format,
+		Quiet:         quiet,
+		Out:           os.Stdout,
+		Err:           os.Stderr,
+		BaseTransport: bt,
 	}
 	return env, sc, sc, nil
 }
@@ -71,21 +108,19 @@ func runWIFToken(ctx context.Context, cmd *cobra.Command, serviceURL, oidcToken,
 	if strings.TrimSpace(serviceURL) == "" {
 		serviceURL = strings.TrimSpace(os.Getenv("WESTYX_SERVICE_URL"))
 	}
-	debug, _ := cmd.Flags().GetBool("debug")
-	rt := http.DefaultTransport
-	if httpdebug.Enabled(debug) {
-		rt = &httpdebug.Transport{Inner: rt, Out: os.Stderr}
+	directHC, nexusHC, bt, err := newCIWIFClients(ctx, cmd)
+	if err != nil {
+		return err
 	}
-	hc := &http.Client{Transport: rt, Timeout: 30 * time.Second}
+	defer bt.Close() //nolint:errcheck
 
 	if strings.TrimSpace(oidcToken) == "" {
-		var err error
-		oidcToken, _, err = ciwif.DetectOIDCToken(ctx, hc, audience, nil)
+		oidcToken, _, err = ciwif.DetectOIDCToken(ctx, directHC, audience, nil)
 		if err != nil {
 			return err
 		}
 	}
-	res, err := ciwif.ExchangeToken(ctx, hc, serviceURL, oidcToken)
+	res, err := ciwif.ExchangeToken(ctx, nexusHC, serviceURL, oidcToken)
 	if err != nil {
 		return err
 	}

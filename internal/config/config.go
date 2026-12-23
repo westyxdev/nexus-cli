@@ -44,9 +44,13 @@ type ContextConfig struct {
 }
 
 type Config struct {
-	Auth     AuthConfig    `json:"auth"`
-	Context  ContextConfig `json:"context"`
-	Endpoint string        `json:"endpoint"`
+	Auth        AuthConfig    `json:"auth"`
+	Context     ContextConfig `json:"context"`
+	Endpoint    string        `json:"endpoint"`
+	HubURL      string        `json:"hub_url,omitempty"`
+	ConnectorID string        `json:"connector_id,omitempty"`
+	HubCACert   string        `json:"hub_ca_cert,omitempty"`
+	CACertFile  string        `json:"ca_cert_file,omitempty"`
 }
 
 type configFile struct {
@@ -107,6 +111,67 @@ func (s *Store) Path() string {
 // Dir returns the directory containing config.json.
 func (s *Store) Dir() string {
 	return s.dir
+}
+
+// ProfileTunnelCertPaths returns the per-profile Tier 2 mTLS certificate, key,
+// and CA paths under os.UserConfigDir()/westyx/profiles/<profile>/.
+func ProfileTunnelCertPaths(profile string) (certPath, keyPath, caPath string, err error) {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", "", "", err
+	}
+	return ProfileTunnelCertPathsAt(filepath.Join(base, "westyx"), profile)
+}
+
+// ProfileTunnelCertPathsAt returns the per-profile Tier 2 mTLS certificate, key,
+// and CA paths under baseDir/profiles/<profile>/.
+func ProfileTunnelCertPathsAt(baseDir, profile string) (certPath, keyPath, caPath string, err error) {
+	if profile == "" {
+		profile = DefaultProfile
+	}
+	if err := ValidateProfileName(profile); err != nil {
+		return "", "", "", err
+	}
+	dir := filepath.Join(baseDir, "profiles", profile)
+	return filepath.Join(dir, "client.crt"), filepath.Join(dir, "client.key"), filepath.Join(dir, "ca.crt"), nil
+}
+
+// TunnelCertPaths returns the Tier 2 mTLS certificate, key, and CA paths for
+// this Store's effective profile.
+func (s *Store) TunnelCertPaths() (certPath, keyPath, caPath string, err error) {
+	name, err := s.ProfileName()
+	if err != nil {
+		return "", "", "", err
+	}
+	return ProfileTunnelCertPathsAt(s.dir, name)
+}
+
+// WriteFileAtomic creates the parent directory with mode 0700 and atomically
+// writes data to path with filePerm.
+func WriteFileAtomic(path string, data []byte, filePerm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()        //nolint:errcheck
+		os.Remove(tmpPath) //nolint:errcheck
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath) //nolint:errcheck
+		return err
+	}
+	if err := os.Chmod(tmpPath, filePerm); err != nil {
+		os.Remove(tmpPath) //nolint:errcheck
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 func (s *Store) loadFile() (*configFile, error) {

@@ -145,12 +145,20 @@ func RunDevRunArgs(
 	if target.Endpoint != "" {
 		nexusEnv = append(nexusEnv, serviceEndpointEnv+"="+target.Endpoint)
 	}
-	broker, err := devRunBroker(env, target)
+	tunnelEnv, closeTunnelProxy, err := devRunEphemeralProxy(ctx, env, target)
+	if err != nil {
+		return err
+	}
+	if closeTunnelProxy != nil {
+		defer closeTunnelProxy()
+		nexusEnv = append(nexusEnv, tunnelEnv...)
+	}
+	broker, closeBroker, err := devRunBroker(ctx, env, target)
 	if err != nil {
 		return err
 	}
 	if broker != nil {
-		defer broker.Close() //nolint:errcheck
+		defer closeBroker()
 		nexusEnv = append(nexusEnv, devBrokerEnv+"="+broker.URL())
 	}
 
@@ -167,7 +175,7 @@ func RunDevRunArgs(
 		}, time.Now())
 	}
 
-	return devRunDispatch(ctx, execHooks, broker != nil, withoutKeys(os.Environ(), nexusEnv), nexusEnv, commandArgs, command)
+	return devRunDispatch(ctx, execHooks, broker != nil || closeTunnelProxy != nil, withoutKeys(os.Environ(), nexusEnv), nexusEnv, commandArgs, command)
 }
 
 func devRunResolveResources(ctx context.Context, env *Env, runAPI DevRunAPI, wxFile wxfile.File, wxPath string, profileUnreachable bool) ([]wxfile.Resource, nexusread.Source, error) {

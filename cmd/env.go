@@ -17,6 +17,7 @@ import (
 	"github.com/westyxdev/nexus-cli/internal/clierror"
 	"github.com/westyxdev/nexus-cli/internal/config"
 	"github.com/westyxdev/nexus-cli/internal/endpoint"
+	"github.com/westyxdev/nexus-cli/internal/httpclient"
 	"github.com/westyxdev/nexus-cli/internal/httpdebug"
 )
 
@@ -52,6 +53,72 @@ type Env struct {
 	CredsDir string
 	// Profile is the resolved profile name for this invocation.
 	Profile string
+
+	// Tunnel & CA settings resolved for this invocation.
+	HubURL      string
+	ConnectorID string
+	HubCACert   string
+	CACertFile  string
+
+	// BaseTransport owns the shared custom CA / wxnet tunnel transport for this invocation.
+	BaseTransport *httpclient.BaseTransport
+	// TicketMinter optionally overrides POST /v1/admin/tunnel/token (used in tests).
+	TicketMinter httpclient.TicketMinter
+}
+
+// Close releases any underlying HTTP transport and wxnet tunnel resources.
+func (e *Env) Close() error {
+	if e == nil || e.BaseTransport == nil {
+		return nil
+	}
+	return e.BaseTransport.Close()
+}
+
+var activeBaseTransport *httpclient.BaseTransport
+
+func setActiveBaseTransport(bt *httpclient.BaseTransport) {
+	if activeBaseTransport != nil && activeBaseTransport != bt {
+		_ = activeBaseTransport.Close()
+	}
+	activeBaseTransport = bt
+}
+
+func closeActiveBaseTransport() {
+	if activeBaseTransport != nil {
+		_ = activeBaseTransport.Close()
+		activeBaseTransport = nil
+	}
+}
+
+func newBaseTransportForStore(ctx context.Context, cmd *cobra.Command, store *config.Store) (*httpclient.BaseTransport, string, string, string, string, string, error) {
+	endpointOverride := resolveEndpointOverride(cmd, store)
+	apiBase := endpoint.ResolveAPIBase(endpointOverride)
+	hubURL := resolveHubURL(cmd, store)
+	connectorID := resolveConnectorID(store)
+	hubCACert := resolveHubCACert(store)
+	caCertFile := resolveCACertFile(store)
+
+	var certFile, keyFile string
+	if store != nil {
+		if c, k, _, err := store.TunnelCertPaths(); err == nil {
+			certFile, keyFile = c, k
+		}
+	}
+
+	bt, err := httpclient.NewBaseTransport(ctx, httpclient.Config{
+		HubURL:         hubURL,
+		ConnectorID:    connectorID,
+		HubCACert:      hubCACert,
+		CACertFile:     caCertFile,
+		ClientCertFile: certFile,
+		ClientKeyFile:  keyFile,
+		AdminHost:      httpclient.HostFromURL(apiBase),
+		Logger:         httpclient.NewWarnLogger(os.Stderr),
+	})
+	if err != nil {
+		return nil, "", "", "", "", "", err
+	}
+	return bt, endpointOverride, hubURL, connectorID, hubCACert, caCertFile, nil
 }
 
 // resolveProfile resolves the explicit profile override in precedence order:
@@ -107,13 +174,19 @@ func newEnv(cmd *cobra.Command) (*Env, error) {
 		return nil, err
 	}
 
-	ep, err := endpoint.Resolve(resolveEndpointOverride(cmd, store))
+	bt, endpointOverride, hubURL, connectorID, hubCACert, caCertFile, err := newBaseTransportForStore(cmd.Context(), cmd, store)
 	if err != nil {
 		return nil, err
 	}
+	ep, err := endpoint.ResolveWithClient(endpointOverride, &http.Client{Transport: bt.RoundTripper()})
+	if err != nil {
+		_ = bt.Close()
+		return nil, err
+	}
+	bt.RegisterAuthHost(ep.KeycloakIssuer)
 
 	debug, _ := cmd.Flags().GetBool("debug")
-	transport := auth.NewTransport(store, ep)
+	transport := auth.NewTransportWithBase(store, ep, bt.RoundTripper())
 	if httpdebug.Enabled(debug) {
 		transport = &httpdebug.Transport{Inner: transport, Out: os.Stderr}
 	}
@@ -128,6 +201,11 @@ func newEnv(cmd *cobra.Command) (*Env, error) {
 	tenantID, projectID := resolveContext(cmd, store, cwd)
 	tenantID, projectID = resolveContextNames(cmd.Context(), client, os.Stderr, tenantID, projectID)
 	client.SetTenantID(tenantID)
+	bt.SetTicketMinter(func(ctx context.Context) (string, error) {
+		tok, _, err := client.MintTunnelToken(ctx)
+		return tok, err
+	})
+	setActiveBaseTransport(bt)
 	environment, envSource := resolveEnvironment(cmd, store, cwd)
 	format, _ := cmd.Flags().GetString("format")
 	quiet, _ := cmd.Flags().GetBool("quiet")
@@ -157,6 +235,11 @@ func newEnv(cmd *cobra.Command) (*Env, error) {
 		Err:               os.Stderr,
 		Environment:       environment,
 		EnvironmentSource: envSource,
+		HubURL:            hubURL,
+		ConnectorID:       connectorID,
+		HubCACert:         hubCACert,
+		CACertFile:        caCertFile,
+		BaseTransport:     bt,
 	}, nil
 }
 
@@ -245,4 +328,54 @@ func resolveEndpointOverrideWithSource(cmd *cobra.Command, store *config.Store) 
 		}
 	}
 	return "", envSourceNone
+}
+
+// resolveHubURL resolves the wxnet hub URL override in precedence order:
+// --hub-url flag > WESTYX_HUB_URL env var > persisted cfg.HubURL > "".
+func resolveHubURL(cmd *cobra.Command, store *config.Store) string {
+	return resolveStringWithPrecedence(cmd, "hub-url", "WESTYX_HUB_URL", store, func(c *config.Config) string {
+		return c.HubURL
+	})
+}
+
+// resolveConnectorID resolves the wxnet connector ID: WESTYX_CONNECTOR_ID > cfg.ConnectorID.
+func resolveConnectorID(store *config.Store) string {
+	return resolveStringWithPrecedence(nil, "", "WESTYX_CONNECTOR_ID", store, func(c *config.Config) string {
+		return c.ConnectorID
+	})
+}
+
+// resolveHubCACert resolves the wxnet hub CA bundle path: WESTYX_HUB_CA_CERT > cfg.HubCACert.
+func resolveHubCACert(store *config.Store) string {
+	return resolveStringWithPrecedence(nil, "", "WESTYX_HUB_CA_CERT", store, func(c *config.Config) string {
+		return c.HubCACert
+	})
+}
+
+// resolveCACertFile resolves the Nexus custom Root CA bundle path: WESTYX_CA_CERT > cfg.CACertFile.
+func resolveCACertFile(store *config.Store) string {
+	return resolveStringWithPrecedence(nil, "", "WESTYX_CA_CERT", store, func(c *config.Config) string {
+		return c.CACertFile
+	})
+}
+
+func resolveStringWithPrecedence(cmd *cobra.Command, flagName, envName string, store *config.Store, pick func(*config.Config) string) string {
+	if cmd != nil && flagName != "" {
+		if flagVal, _ := cmd.Flags().GetString(flagName); strings.TrimSpace(flagVal) != "" {
+			return strings.TrimSpace(flagVal)
+		}
+	}
+	if envName != "" {
+		if envVal := strings.TrimSpace(os.Getenv(envName)); envVal != "" {
+			return envVal
+		}
+	}
+	if store != nil && pick != nil {
+		if cfg, err := store.Load(); err == nil {
+			if val := strings.TrimSpace(pick(cfg)); val != "" {
+				return val
+			}
+		}
+	}
+	return ""
 }

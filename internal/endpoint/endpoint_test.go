@@ -84,3 +84,31 @@ func TestResolve_DefaultsReturnHardcodedConstants(t *testing.T) {
 		t.Error("OAuthClientID should not be empty")
 	}
 }
+
+func TestResolveWithClient_UsesProvidedTransport(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"keycloak_issuer":"https://custom-sso.local/realms/r","oauth_client_id":"cid"}`))
+	}))
+	defer srv.Close()
+
+	var used bool
+	hc := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		used = true
+		return http.DefaultTransport.RoundTrip(req)
+	})}
+	cfg, err := endpoint.ResolveWithClient(srv.URL, hc)
+	if err != nil {
+		t.Fatalf("ResolveWithClient: %v", err)
+	}
+	if !used {
+		t.Fatal("expected custom client transport to be used")
+	}
+	if cfg.KeycloakIssuer != "https://custom-sso.local/realms/r" {
+		t.Errorf("KeycloakIssuer = %q", cfg.KeycloakIssuer)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

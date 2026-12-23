@@ -44,10 +44,19 @@ var loginCmd = &cobra.Command{
 			return err
 		}
 
-		ep, err := endpoint.Resolve(resolveEndpointOverride(cmd, store))
+		bt, endpointOverride, _, _, _, _, err := newBaseTransportForStore(cmd.Context(), cmd, store)
 		if err != nil {
 			return err
 		}
+		defer bt.Close() //nolint:errcheck
+
+		ep, err := endpoint.ResolveWithClient(endpointOverride, &http.Client{Transport: bt.RoundTripper()})
+		if err != nil {
+			return err
+		}
+		bt.RegisterAuthHost(ep.KeycloakIssuer)
+		baseHC := &http.Client{Transport: bt.RoundTripper(), Timeout: 10 * time.Second}
+		authHC := &http.Client{Transport: bt.RoundTripper(), Timeout: 30 * time.Second}
 
 		var persistEndpoint string
 		if cmd.Flags().Changed("endpoint") {
@@ -58,11 +67,11 @@ var loginCmd = &cobra.Command{
 		var doAuth AuthFn
 		if auth.DetectFlow(noBrowser) == auth.Device {
 			doAuth = func(ctx context.Context, ep endpoint.Config) (*auth.Tokens, error) {
-				return auth.DeviceFlow(ctx, ep, os.Stdout)
+				return auth.DeviceFlowWithClient(ctx, ep, os.Stdout, authHC)
 			}
 		} else {
 			doAuth = func(ctx context.Context, ep endpoint.Config) (*auth.Tokens, error) {
-				return auth.PKCEFlow(ctx, ep, nil)
+				return auth.PKCEFlowWithClient(ctx, ep, nil, authHC)
 			}
 		}
 
@@ -70,6 +79,7 @@ var loginCmd = &cobra.Command{
 		return RunLoginWithOptions(cmd.Context(), LoginOptions{
 			Endpoint:        ep,
 			DoAuth:          doAuth,
+			HTTPClient:      baseHC,
 			ConfigDir:       configDir,
 			Out:             os.Stdout,
 			ErrOut:          os.Stderr,
@@ -90,6 +100,7 @@ func init() {
 type LoginOptions struct {
 	Endpoint        endpoint.Config
 	DoAuth          AuthFn
+	HTTPClient      *http.Client
 	ConfigDir       string
 	Out             io.Writer
 	ErrOut          io.Writer
@@ -161,7 +172,10 @@ func RunLoginWithOptions(ctx context.Context, opts LoginOptions) error {
 	}
 
 	// Fetch tenants with a bare client (no refresh transport - tokens are fresh).
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
 	tenants, err := fetchJSON[api.Tenant](ctx, client, opts.Endpoint.APIBase+"/v1/admin/tenants", tokens.AccessToken, "")
 	if err != nil {
 		return err

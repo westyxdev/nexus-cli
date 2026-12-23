@@ -106,6 +106,7 @@ func registerPersistentFlags() {
 	rootCmd.PersistentFlags().StringP("format", "f", "table", "Output format: table, json, plain")
 	rootCmd.PersistentFlags().BoolP("quiet", "q", false, "Suppress non-essential output")
 	rootCmd.PersistentFlags().String("endpoint", "", "Override API endpoint")
+	rootCmd.PersistentFlags().String("hub-url", "", "Override wxnet hub WebSocket URL (also WESTYX_HUB_URL)")
 	rootCmd.PersistentFlags().Bool("no-browser", false, "Force Device Flow authentication")
 	rootCmd.PersistentFlags().Bool("debug", false, "Trace HTTP requests to stderr (also WESTYX_DEBUG=1)")
 }
@@ -183,6 +184,7 @@ func registerStartFetch(cmd *cobra.Command, cachePath string, prev *updatecheck.
 }
 
 func registerPostRunE(cmd *cobra.Command, _ []string) error {
+	defer closeActiveBaseTransport()
 	var entry *updatecheck.CacheEntry
 	fetched := updateChecker != nil
 

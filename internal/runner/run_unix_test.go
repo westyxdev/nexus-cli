@@ -121,3 +121,61 @@ func waitFor(t *testing.T, path string) {
 	}
 	t.Fatalf("%s never appeared", path)
 }
+
+func TestRunArgs_CancelSignalsProcessGroupAndKillsGrandchild(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	readyFile := filepath.Join(dir, "ready")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunArgs(ctx, nil, []string{"PIDFILE=" + pidFile, "READY=" + readyFile}, []string{
+			"sh", "-c", `sleep 60 & echo $! > "$PIDFILE"; touch "$READY"; wait`,
+		})
+	}()
+
+	waitFor(t, readyFile)
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gpid int
+	if err := parsePID(string(pidBytes), &gpid); err != nil {
+		t.Fatalf("parse grandchild pid %q: %v", string(pidBytes), err)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunArgs did not return after ctx cancel")
+	}
+
+	// Grandchild must be terminated because the entire process group received SIGTERM.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(gpid, 0); err != nil {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = syscall.Kill(gpid, syscall.SIGKILL)
+	t.Fatalf("grandchild pid %d survived process-group cancellation", gpid)
+}
+
+func parsePID(raw string, out *int) error {
+	var n int
+	for _, b := range raw {
+		if b >= '0' && b <= '9' {
+			n = n*10 + int(b-'0')
+		} else if n > 0 {
+			break
+		}
+	}
+	if n <= 0 {
+		return os.ErrInvalid
+	}
+	*out = n
+	return nil
+}
