@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -264,29 +265,235 @@ func TestRunDevSetup_JSONFormatEmitsTheActions(t *testing.T) {
 	assert.Contains(t, out, `{"actions":[{"title":"Add the Westyx dev proxy to vite.config.ts","file":"vite.config.ts"`)
 }
 
-func TestDevSetupFrontend_MobileOnlyDoesNothing(t *testing.T) {
-	dir := frontendDir(t, map[string]string{"angular.json": angularJSON})
+func TestDevSetupFrontend_MobilePrintsMetroProxySnippet(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"dependencies":{"expo":"~52.0.0","react-native":"0.76.0"}}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "metro.config.js"), []byte("module.exports = {};\n"), 0o644))
+
+	actions, err := devSetupFrontend(setupEnv(dir), []devcreds.Entry{{ServiceName: "ios", ServiceKind: "mobile"}})
+	require.NoError(t, err)
+	require.Len(t, actions, 1)
+	assert.Equal(t, "metro.config.js", actions[0].File)
+	assert.Contains(t, actions[0].Why, "dev-server-only")
+	assert.Contains(t, actions[0].Why, "WESTYX_DEV_ALLOW_LAN=1")
+	joined := strings.Join(actions[0].Lines, "\n")
+	assert.Contains(t, joined, "require('node:http')")
+	assert.Contains(t, joined, "pipeline(up, res")
+	assert.Contains(t, joined, "config.server = {")
+}
+
+func TestDevSetupFrontend_MobileMissingMetroConfigEmitsFullFile(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"dependencies":{"expo":"~52.0.0"}}`), 0o644))
+
+	actions, err := devSetupFrontend(setupEnv(dir), []devcreds.Entry{{ServiceName: "ios", ServiceKind: "mobile"}})
+	require.NoError(t, err)
+	require.Len(t, actions, 1)
+	assert.Equal(t, "metro.config.js", actions[0].File)
+	assert.Contains(t, actions[0].Title, "Create metro.config.js")
+	joined := strings.Join(actions[0].Lines, "\n")
+	assert.Contains(t, joined, "expo/metro-config")
+	assert.Contains(t, joined, "module.exports = config;")
+}
+
+func TestDevSetupFrontend_MobileESMConfigUsesImports(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"type":"module","dependencies":{"react-native":"0.76.0"}}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "metro.config.mjs"), []byte("export default {};\n"), 0o644))
+
+	actions, err := devSetupFrontend(setupEnv(dir), []devcreds.Entry{{ServiceName: "ios", ServiceKind: "mobile"}})
+	require.NoError(t, err)
+	require.Len(t, actions, 1)
+	assert.Equal(t, "metro.config.mjs", actions[0].File)
+	joined := strings.Join(actions[0].Lines, "\n")
+	assert.Contains(t, joined, "import http from 'node:http';")
+	assert.NotContains(t, joined, "require(")
+}
+
+func TestDevSetupFrontend_MobileWithAngularOrNativeIsIgnored(t *testing.T) {
+	t.Run("angular project", func(t *testing.T) {
+		dir := frontendDir(t, map[string]string{"angular.json": angularJSON})
+		actions, err := devSetupFrontend(setupEnv(dir), []devcreds.Entry{{ServiceName: "ios", ServiceKind: "mobile"}})
+		require.NoError(t, err)
+		assert.Empty(t, actions)
+		assert.Equal(t, angularJSON, readFile(t, dir, "angular.json"))
+		_, statErr := os.Stat(filepath.Join(dir, angularProxyFile))
+		assert.True(t, os.IsNotExist(statErr))
+	})
+	t.Run("native swift project", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "Package.swift"), []byte("// swift\n"), 0o644))
+		actions, err := devSetupFrontend(setupEnv(dir), []devcreds.Entry{{ServiceName: "ios", ServiceKind: "mobile"}})
+		require.NoError(t, err)
+		assert.Empty(t, actions)
+	})
+}
+
+func TestDevSetupFrontend_MetroSnippetRuntimeBehavior(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"type":"module","dependencies":{"react-native":"0.76.0"}}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "metro.config.mjs"), []byte("export default {};\n"), 0o644))
+	actions, err := devSetupFrontend(setupEnv(dir), []devcreds.Entry{{ServiceName: "ios", ServiceKind: "mobile"}})
+	require.NoError(t, err)
+	require.Len(t, actions, 1)
+
+	snippet := strings.Join(actions[0].Lines, "\n")
+	harness := strings.Replace(snippet, "config.server = {", "const config = {}; config.server = {", 1) + `
+import assert from 'node:assert/strict';
+let upstreamClosed = false;
+let upstreamDropRes;
+const broker = http.createServer((req, res) => {
+  assert.ok(req.url.startsWith('/secret/__westyx/'), 'secret prefix preserved: ' + req.url);
+  if (req.url.endsWith('/session')) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  if (req.url.endsWith('/stream')) {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: hi\n\n');
+    req.on('close', () => { upstreamClosed = true; });
+    return;
+  }
+  if (req.url.endsWith('/drop')) {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.write('partial');
+    upstreamDropRes = res;
+    setTimeout(() => res.destroy(), 30);
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+await new Promise((r) => broker.listen(0, '127.0.0.1', r));
+process.env.WESTYX_DEV_BROKER = 'http://127.0.0.1:' + broker.address().port + '/secret';
+const mw = config.server.enhanceMiddleware((_req, res) => { res.statusCode = 204; res.end(); });
+const server = http.createServer((req, res) => mw(req, res, () => {}));
+await new Promise((r) => server.listen(0, '127.0.0.1', r));
+const port = server.address().port;
+
+const req = (path, headers = {}) => new Promise((resolve, reject) => {
+  const r = http.request({ host: '127.0.0.1', port, path, headers }, (res) => {
+    let body = '';
+    res.on('data', (c) => { body += c; });
+    res.on('end', () => resolve({ status: res.statusCode, body }));
+    res.on('error', reject);
+  });
+  r.on('error', reject);
+  r.end();
+});
+
+// 1. Valid loopback request forwards with secret path.
+const ok = await req('/__westyx/session');
+assert.equal(ok.status, 200);
+assert.equal(ok.body, '{"ok":true}');
+
+// 2. Unexpected Host (DNS rebinding) rejected.
+const badHost = await req('/__westyx/session', { Host: 'evil.example.com' });
+assert.equal(badHost.status, 403);
+
+// 3. Cross-origin Origin rejected.
+const badOrigin = await req('/__westyx/session', { Origin: 'https://evil.example.com' });
+assert.equal(badOrigin.status, 403);
+
+// 4. Client disconnect destroys upstream stream.
+await new Promise((resolve) => {
+  const r = http.request({ host: '127.0.0.1', port, path: '/__westyx/stream' }, (res) => {
+    res.once('data', () => { r.destroy(); setTimeout(resolve, 100); });
+  });
+  r.end();
+});
+assert.equal(upstreamClosed, true, 'upstream stream must close on client disconnect');
+
+// 5. Upstream abort destroys client response instead of hanging.
+await assert.rejects(() => req('/__westyx/drop'));
+
+// 6. Remote non-local IP rejected directly via unit invocation (including 10.0.2.2 as remote).
+for (const remoteAddress of ['203.0.113.9', '10.0.2.2']) {
+  let deniedStatus = 0;
+  mw({ url: '/__westyx/session', headers: { host: '127.0.0.1:' + port }, socket: { remoteAddress } },
+     { statusCode: 0, end() { deniedStatus = this.statusCode; } }, () => {});
+  assert.equal(deniedStatus, 403, 'must deny remote ' + remoteAddress);
+}
+
+// 7. With WESTYX_DEV_ALLOW_LAN=1, public remote IP and public Host are still rejected.
+process.env.WESTYX_DEV_ALLOW_LAN = '1';
+for (const tc of [
+  { remoteAddress: '203.0.113.9', host: '192.168.1.10:8081' },
+  { remoteAddress: '192.168.1.50', host: 'evil.example.com' },
+]) {
+  let deniedStatus = 0;
+  mw({ url: '/__westyx/session', headers: { host: tc.host }, socket: { remoteAddress: tc.remoteAddress } },
+     { statusCode: 0, end() { deniedStatus = this.statusCode; } }, () => {});
+  assert.equal(deniedStatus, 403, 'must deny ' + JSON.stringify(tc));
+}
+delete process.env.WESTYX_DEV_ALLOW_LAN;
+
+server.close();
+broker.close();
+`
+	mjsPath := filepath.Join(dir, "test-metro.mjs")
+	require.NoError(t, os.WriteFile(mjsPath, []byte(harness), 0o600))
+	cmd := exec.Command(nodePath, mjsPath)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "node harness failed:\n%s", string(out))
+}
+
+func TestDevSetupFrontend_MobileTSConfigMatchesStyle(t *testing.T) {
+	t.Run("commonjs ts", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"dependencies":{"react-native":"0.76.0"}}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "metro.config.ts"), []byte("const x = require('@react-native/metro-config');\nmodule.exports = x;\n"), 0o644))
+		actions, err := devSetupFrontend(setupEnv(dir), []devcreds.Entry{{ServiceName: "ios", ServiceKind: "mobile"}})
+		require.NoError(t, err)
+		require.Len(t, actions, 1)
+		joined := strings.Join(actions[0].Lines, "\n")
+		assert.Contains(t, joined, "require('node:http')")
+		assert.NotContains(t, joined, "import http from")
+	})
+	t.Run("esm ts", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"dependencies":{"react-native":"0.76.0"}}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "metro.config.ts"), []byte("import { getDefaultConfig } from '@react-native/metro-config';\nexport default getDefaultConfig(__dirname);\n"), 0o644))
+		actions, err := devSetupFrontend(setupEnv(dir), []devcreds.Entry{{ServiceName: "ios", ServiceKind: "mobile"}})
+		require.NoError(t, err)
+		require.Len(t, actions, 1)
+		joined := strings.Join(actions[0].Lines, "\n")
+		assert.Contains(t, joined, "import http from 'node:http';")
+		assert.NotContains(t, joined, "require(")
+	})
+}
+
+func TestDevSetupFrontend_MobileWithExistingMetroProxyIsQuiet(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"dependencies":{"react-native":"0.76.0"}}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "metro.config.js"), []byte("// proxies /__westyx\n"), 0o644))
+
 	actions, err := devSetupFrontend(setupEnv(dir), []devcreds.Entry{{ServiceName: "ios", ServiceKind: "mobile"}})
 	require.NoError(t, err)
 	assert.Empty(t, actions)
-	assert.Equal(t, angularJSON, readFile(t, dir, "angular.json"))
-	_, statErr := os.Stat(filepath.Join(dir, angularProxyFile))
-	assert.True(t, os.IsNotExist(statErr), "proxy.conf.mjs must not be created for mobile services")
 }
 
-func TestRunDevSetup_MobileServiceRecordsKindWithoutDevServerProxy(t *testing.T) {
-	dir := frontendDir(t, map[string]string{"angular.json": angularJSON})
+func TestRunDevSetup_MobileServiceRecordsKindAndEmitsMetroAction(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"scripts":{"start":"expo start"},"dependencies":{"expo":"~52.0.0"}}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "metro.config.js"), []byte("module.exports = {};\n"), 0o644))
 	writeRunConfig(t, dir, "workspace {\n  tenant  = \"t\"\n}\n\nscript \"dev\" {\n  command = \"npm start\"\n  service = \"ios\"\n}\n")
 	credsDir := t.TempDir()
+	env := setupEnv(dir)
+	env.Format = "json"
 	fake := &multiSetupAPI{services: map[string]api.Service{"ios": {ID: "s-mob", Name: "ios", Kind: "mobile", Endpoint: "https://ios.westyx.dev"}}}
 
-	require.NoError(t, RunDevSetup(context.Background(), setupEnv(dir), fake, DevSetupOptions{CredsDir: credsDir, OIDCToken: tok("jwt")}))
+	require.NoError(t, RunDevSetup(context.Background(), env, fake, DevSetupOptions{CredsDir: credsDir, OIDCToken: tok("jwt")}))
 
 	entries, err := devcreds.Load(credsDir)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	assert.Equal(t, "mobile", entries[0].ServiceKind)
-	assert.Equal(t, angularJSON, readFile(t, dir, "angular.json"))
-	_, statErr := os.Stat(filepath.Join(dir, angularProxyFile))
-	assert.True(t, os.IsNotExist(statErr), "proxy.conf.mjs must not be created for mobile services")
+	out := env.Out.(*bytes.Buffer).String()
+	assert.Contains(t, out, `"file":"metro.config.js"`)
+	assert.Contains(t, out, `enhanceMiddleware`)
 }

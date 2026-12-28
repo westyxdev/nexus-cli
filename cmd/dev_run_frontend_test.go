@@ -103,39 +103,58 @@ func TestRunDevRun_BackendKeepsExec(t *testing.T) {
 	assert.NotContains(t, got.stderr, "browser")
 }
 
-func TestRunDevRun_MobileKeepsExecAndSkipsBroker(t *testing.T) {
-	got, err := runFrontend(t, "mobile", "", map[string]string{"package.json": `{"scripts":{"dev":"vite"}}`, "vite.config.ts": "export default {}\n"})
+func TestRunDevRun_MobileStartsBrokerAndSetsEnv(t *testing.T) {
+	got, err := runFrontend(t, "mobile", "", map[string]string{
+		"package.json":    `{"scripts":{"start":"expo start"},"dependencies":{"expo":"~52.0.0"}}`,
+		"metro.config.js": "module.exports = { server: { enhanceMiddleware: (m) => (req, res, next) => req.url?.startsWith('/__westyx') ? next() : m(req, res, next) } };\n",
+	})
 	require.NoError(t, err)
-	assert.True(t, got.execCalled)
-	assert.False(t, got.runCalled)
-	assert.Empty(t, envValue(got.extra, devBrokerEnv))
+	assert.True(t, got.runCalled, "a mobile script is supervised under the session broker")
+	assert.False(t, got.execCalled)
+	assert.True(t, strings.HasPrefix(got.brokerURL, "http://127.0.0.1:"))
+	assert.Contains(t, got.session, `"token":"session-token"`)
 	assert.Equal(t, "https://neon-ocean.westyx.dev", envValue(got.extra, serviceEndpointEnv))
-	assert.NotContains(t, got.stderr, "browser")
+	assert.NotContains(t, got.stderr, got.brokerURL, "the broker URL carries its secret")
 	assert.NotContains(t, got.stderr, "has no /__westyx proxy")
+	for _, kv := range got.extra {
+		assert.NotContains(t, kv, "wxp_")
+		assert.NotContains(t, kv, "wxs_")
+	}
+
+	_, err = http.Get(got.brokerURL + "/__westyx/session")
+	assert.Error(t, err, "the broker is closed once the process ends")
 }
 
-func TestRunDevRun_MobileKindFromCredentialSkipsBroker(t *testing.T) {
+func TestRunDevRun_MobileKindFromCredentialStartsBroker(t *testing.T) {
 	dir := t.TempDir()
 	writeRunConfig(t, dir, serviceConfig)
 	writeRunWx(t, dir, ".wx", minimalWx)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "vite.config.ts"), []byte("export default {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"scripts":{"start":"react-native start"},"dependencies":{"react-native":"0.76.0"}}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "metro.config.js"), []byte("module.exports = {};\n"), 0o644))
 	env := devRunEnv(t, dir)
 	env.ProjectID = "p-1"
 	withCredential(t, env, devcreds.Entry{ServiceID: "s-1", ServiceName: "website", ProjectID: "p-1",
 		Endpoint: "https://neon-ocean.westyx.dev", Token: "t", ExpiresAt: time.Now().Add(time.Hour), ServiceKind: "mobile"})
-	execCalled := false
+	ran := false
+	var brokerURL string
 	err := RunDevRun(context.Background(), env, &fakeRunAPI{serviceErr: errors.New("connection refused")}, "", "",
-		func(_, extra []string, _ string) error {
-			execCalled = true
-			assert.Empty(t, envValue(extra, devBrokerEnv))
+		func(_, _ []string, _ string) error {
+			t.Error("mobile service must run under the session broker, not exec")
 			return nil
 		},
-		func(_, _ []string, _ string) error {
-			t.Error("browser session broker must not start for mobile services")
+		func(_, extra []string, _ string) error {
+			ran = true
+			brokerURL = envValue(extra, devBrokerEnv)
+			for _, kv := range extra {
+				assert.NotContains(t, kv, "wxp_")
+				assert.NotContains(t, kv, "wxs_")
+			}
 			return nil
 		})
 	require.NoError(t, err)
-	assert.True(t, execCalled)
+	assert.True(t, ran)
+	assert.True(t, strings.HasPrefix(brokerURL, "http://127.0.0.1:"))
+	assert.Contains(t, env.Err.(*bytes.Buffer).String(), "⚠ metro.config.js has no /__westyx proxy")
 }
 
 func TestRunDevRun_FrontendKindFromTheCredential(t *testing.T) {
@@ -162,22 +181,35 @@ func TestRunDevRun_UnknownKindWithAFrameworkIsFrontend(t *testing.T) {
 
 func TestRunDevRun_MissingProxyIsAWarning(t *testing.T) {
 	tests := []struct {
-		name  string
-		files map[string]string
-		file  string
+		name    string
+		kind    string
+		files   map[string]string
+		file    string
+		subject string
 	}{
-		{"vite", map[string]string{"package.json": `{}`, "vite.config.ts": "export default {}\n"}, "vite.config.ts"},
-		{"next without config", map[string]string{"package.json": `{"dependencies":{"next":"15"}}`}, "next.config.mjs"},
-		{"angular without proxyConfig", map[string]string{"package.json": `{}`, "angular.json": angularJSON}, "angular.json"},
+		{"vite", "frontend", map[string]string{"package.json": `{}`, "vite.config.ts": "export default {}\n"}, "vite.config.ts", "the browser SDK"},
+		{"next without config", "frontend", map[string]string{"package.json": `{"dependencies":{"next":"15"}}`}, "next.config.mjs", "the browser SDK"},
+		{"angular without proxyConfig", "frontend", map[string]string{"package.json": `{}`, "angular.json": angularJSON}, "angular.json", "the browser SDK"},
+		{"expo without metro config", "mobile", map[string]string{"package.json": `{"dependencies":{"expo":"~52.0.0"}}`}, "metro.config.js", "the React Native SDK"},
+		{"react-native with metro.config.ts", "mobile", map[string]string{"package.json": `{"dependencies":{"react-native":"0.76.0"}}`, "metro.config.ts": "module.exports = {};\n"}, "metro.config.ts", "the React Native SDK"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := runFrontend(t, "frontend", "", tt.files)
+			got, err := runFrontend(t, tt.kind, "", tt.files)
 			require.NoError(t, err)
 			assert.True(t, got.runCalled, "a warning never stops the run")
-			assert.Contains(t, got.stderr, "⚠ "+tt.file+" has no /__westyx proxy - the browser SDK cannot reach its session; run 'westyx dev setup'")
+			assert.Contains(t, got.stderr, "⚠ "+tt.file+" has no /__westyx proxy - "+tt.subject+" cannot reach its session; run 'westyx dev setup'")
 		})
 	}
+}
+
+func TestRunDevRun_NativeMobileKeepsExecAndSkipsBroker(t *testing.T) {
+	got, err := runFrontend(t, "mobile", "mobile", map[string]string{"Package.swift": "// swift-tools-version:5.9\n"})
+	require.NoError(t, err)
+	assert.True(t, got.execCalled)
+	assert.False(t, got.runCalled)
+	assert.Empty(t, envValue(got.extra, devBrokerEnv))
+	assert.NotContains(t, got.stderr, "has no /__westyx proxy")
 }
 
 func TestRunDevRun_AngularProxyInPlaceIsQuiet(t *testing.T) {
