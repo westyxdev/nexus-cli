@@ -144,6 +144,50 @@ func TestDetect(t *testing.T) {
 			},
 		},
 		{
+			name: "expo with metro config js",
+			files: map[string]string{
+				"package.json":    `{"scripts":{"start":"expo start"},"dependencies":{"expo":"~52.0.0","react-native":"0.76.0"}}`,
+				"metro.config.js": "",
+			},
+			want: projectdetect.Project{
+				Stack: "node", PackageManager: "npm", Command: "npm run start",
+				Framework: projectdetect.FrameworkExpo, FrameworkConfig: "metro.config.js",
+			},
+		},
+		{
+			name: "react native with metro config ts",
+			files: map[string]string{
+				"package.json":    `{"scripts":{"start":"react-native start"},"dependencies":{"react-native":"0.76.0"}}`,
+				"metro.config.ts": "",
+			},
+			want: projectdetect.Project{
+				Stack: "node", PackageManager: "npm", Command: "npm run start",
+				Framework: projectdetect.FrameworkReactNative, FrameworkConfig: "metro.config.ts",
+			},
+		},
+		{
+			name: "metro config only detects react native",
+			files: map[string]string{
+				"package.json":     `{"scripts":{"start":"metro start"}}`,
+				"metro.config.cjs": "",
+			},
+			want: projectdetect.Project{
+				Stack: "node", PackageManager: "npm", Command: "npm run start",
+				Framework: projectdetect.FrameworkReactNative, FrameworkConfig: "metro.config.cjs",
+			},
+		},
+		{
+			name: "vite config wins over react-native dependency when no metro config exists",
+			files: map[string]string{
+				"package.json":   `{"scripts":{"dev":"vite"},"dependencies":{"react-native":"0.76.0"},"devDependencies":{"vite":"^7.0.0"}}`,
+				"vite.config.ts": "",
+			},
+			want: projectdetect.Project{
+				Stack: "node", PackageManager: "npm", Command: "npm run dev",
+				Framework: projectdetect.FrameworkVite, FrameworkConfig: "vite.config.ts",
+			},
+		},
+		{
 			name:  "go",
 			files: map[string]string{"go.mod": "module x\n"},
 			want:  projectdetect.Project{Stack: "go", Command: "go run ."},
@@ -228,4 +272,34 @@ func TestDetect_InvalidPackageJSON(t *testing.T) {
 	if err == nil {
 		t.Fatal("Detect: want an error for an unparsable package.json")
 	}
+}
+
+func TestDetectForKind_BreaksTiesByServiceKind(t *testing.T) {
+	t.Run("mobile prefers expo over vite.config.ts", func(t *testing.T) {
+		dir := layout(t, map[string]string{
+			"package.json":   `{"scripts":{"start":"expo start"},"dependencies":{"expo":"~52.0.0"}}`,
+			"vite.config.ts": "",
+		})
+		got, err := projectdetect.DetectForKind(dir, "mobile")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Framework != projectdetect.FrameworkExpo {
+			t.Fatalf("got %q, want %q", got.Framework, projectdetect.FrameworkExpo)
+		}
+	})
+	t.Run("frontend prefers vite over metro.config.js", func(t *testing.T) {
+		dir := layout(t, map[string]string{
+			"package.json":    `{"scripts":{"dev":"vite"},"dependencies":{"react-native":"0.76.0"},"devDependencies":{"vite":"^7.0.0"}}`,
+			"vite.config.ts":  "",
+			"metro.config.js": "",
+		})
+		got, err := projectdetect.DetectForKind(dir, "frontend")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Framework != projectdetect.FrameworkVite || got.FrameworkConfig != "vite.config.ts" {
+			t.Fatalf("got (%q, %q), want (vite, vite.config.ts)", got.Framework, got.FrameworkConfig)
+		}
+	})
 }

@@ -1,5 +1,5 @@
-// Package projectdetect recognises a project's stack, its default run command and its browser
-// framework from the files in one directory.
+// Package projectdetect recognises a project's stack, its default run command and its JS
+// framework (browser or React Native / Expo) from the files in one directory.
 package projectdetect
 
 import (
@@ -13,14 +13,16 @@ import (
 	"strings"
 )
 
-// Framework is a browser framework whose dev server needs the /__westyx proxy.
+// Framework is a JS framework whose dev server needs the /__westyx proxy.
 type Framework string
 
 const (
-	FrameworkNone    Framework = ""
-	FrameworkAngular Framework = "angular"
-	FrameworkVite    Framework = "vite"
-	FrameworkNext    Framework = "next"
+	FrameworkNone        Framework = ""
+	FrameworkAngular     Framework = "angular"
+	FrameworkVite        Framework = "vite"
+	FrameworkNext        Framework = "next"
+	FrameworkExpo        Framework = "expo"
+	FrameworkReactNative Framework = "react-native"
 )
 
 // The stacks Detect recognises.
@@ -41,7 +43,7 @@ type Project struct {
 	PackageManager  string // node only: "npm", "pnpm", "yarn", "bun"
 	Command         string // the default run command, "" when there is no unambiguous one
 	Framework       Framework
-	FrameworkConfig string // path of vite.config.* / next.config.* / angular.json, relative to dir
+	FrameworkConfig string // path of vite.config.* / next.config.* / angular.json / metro.config.*, relative to dir
 	Ambiguity       string // why Command is empty although the stack is known, for the user
 }
 
@@ -49,8 +51,23 @@ type detector func(dir string) (Project, bool, error)
 
 // Detect reads dir only (never its parents) and never executes anything.
 func Detect(dir string) (Project, error) {
-	for _, d := range []detector{detectNode, detectGo, detectRust, detectDotnet, detectMaven, detectGradle, detectPHP, detectPython} {
-		p, ok, err := d(dir)
+	return DetectForKind(dir, "")
+}
+
+// DetectForKind behaves like Detect but prefers JS frameworks matching service kind
+// ("frontend" or "mobile") when a repo contains configs or dependencies for both.
+func DetectForKind(dir, kind string) (Project, error) {
+	for _, d := range []func(string, string) (Project, bool, error){
+		detectNode,
+		func(d, _ string) (Project, bool, error) { return detectGo(d) },
+		func(d, _ string) (Project, bool, error) { return detectRust(d) },
+		func(d, _ string) (Project, bool, error) { return detectDotnet(d) },
+		func(d, _ string) (Project, bool, error) { return detectMaven(d) },
+		func(d, _ string) (Project, bool, error) { return detectGradle(d) },
+		func(d, _ string) (Project, bool, error) { return detectPHP(d) },
+		func(d, _ string) (Project, bool, error) { return detectPython(d) },
+	} {
+		p, ok, err := d(dir, kind)
 		if err != nil || ok {
 			return p, err
 		}
@@ -76,7 +93,7 @@ var lockfiles = []struct{ file, manager string }{
 // knownManagers bounds the packageManager field, whose value becomes part of a command.
 var knownManagers = []string{"bun", "npm", "pnpm", "yarn"}
 
-func detectNode(dir string) (Project, bool, error) {
+func detectNode(dir, kind string) (Project, bool, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, "package.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return Project{}, false, nil
@@ -89,7 +106,7 @@ func detectNode(dir string) (Project, bool, error) {
 		return Project{}, false, fmt.Errorf("package.json: %w", err)
 	}
 	p := Project{Stack: StackNode}
-	p.Framework, p.FrameworkConfig = nodeFramework(dir, pkg)
+	p.Framework, p.FrameworkConfig = nodeFramework(dir, pkg, kind)
 	p.PackageManager, p.Ambiguity = packageManager(dir, pkg)
 	if p.Ambiguity != "" {
 		return p, true, nil
@@ -126,15 +143,42 @@ func packageManager(dir string, pkg packageJSON) (manager, ambiguity string) {
 	}
 }
 
-func nodeFramework(dir string, pkg packageJSON) (Framework, string) {
+func nodeFramework(dir string, pkg packageJSON, kind string) (Framework, string) {
+	metro := firstExisting(dir, "metro.config", "js", "cjs", "mjs", "ts")
+	if kind == "mobile" {
+		if hasDependency(pkg, "expo") {
+			return FrameworkExpo, metro
+		}
+		if hasDependency(pkg, "react-native") || metro != "" {
+			return FrameworkReactNative, metro
+		}
+		return FrameworkNone, ""
+	}
 	if exists(dir, "angular.json") {
 		return FrameworkAngular, "angular.json"
 	}
 	if f := firstExisting(dir, "next.config", "js", "mjs", "ts"); f != "" || hasDependency(pkg, "next") {
 		return FrameworkNext, f
 	}
-	if f := firstExisting(dir, "vite.config", "js", "mjs", "ts", "mts", "cjs"); f != "" || hasDependency(pkg, "vite") {
+	if kind != "frontend" && metro != "" {
+		if hasDependency(pkg, "expo") {
+			return FrameworkExpo, metro
+		}
+		return FrameworkReactNative, metro
+	}
+	if f := firstExisting(dir, "vite.config", "js", "mjs", "ts", "mts", "cjs"); f != "" {
 		return FrameworkVite, f
+	}
+	if kind != "frontend" {
+		if hasDependency(pkg, "expo") {
+			return FrameworkExpo, ""
+		}
+		if hasDependency(pkg, "react-native") {
+			return FrameworkReactNative, ""
+		}
+	}
+	if hasDependency(pkg, "vite") {
+		return FrameworkVite, ""
 	}
 	return FrameworkNone, ""
 }

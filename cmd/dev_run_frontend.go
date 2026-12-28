@@ -30,8 +30,12 @@ func devRunBroker(ctx context.Context, env *Env, target devRunTarget) (*devbroke
 	if target.Endpoint == "" || !devRunIsFrontend(env, target) {
 		return nil, nil, nil
 	}
-	if file := devRunProxyMissing(env.CWD); file != "" {
-		fmt.Fprintf(env.Err, "⚠ %s has no /__westyx proxy - the browser SDK cannot reach its session; run 'westyx dev setup'\n", file)
+	if file := devRunProxyMissingForKind(env.CWD, target.Kind); file != "" {
+		subject := "the browser SDK"
+		if isMobileTarget(target) {
+			subject = "the React Native SDK"
+		}
+		fmt.Fprintf(env.Err, "⚠ %s has no /__westyx proxy - %s cannot reach its session; run 'westyx dev setup'\n", file, subject)
 	}
 
 	tunnelUpstream, closeTunnel, err := setupDevRunBrokerTunnel(ctx, env, target)
@@ -112,19 +116,42 @@ func devRunSupervisor(runFn func(base, extra []string, command string) error) fu
 	return runFn
 }
 
-// devRunIsFrontend is the service's kind ("mobile" returns false so the browser broker never starts);
-// a credential from an older CLI records none, and then a recognised browser framework decides.
+func isMobileFramework(fw projectdetect.Framework) bool {
+	return fw == projectdetect.FrameworkExpo || fw == projectdetect.FrameworkReactNative
+}
+
+func isMobileTarget(target devRunTarget) bool {
+	return target.Kind == "mobile"
+}
+
+// devRunIsFrontend reports whether the service uses the local /__westyx session broker.
+// Browser frontend services always do; mobile services do only when a JS/Metro framework
+// (Expo or React Native) is detected, so native Swift/Kotlin/Flutter projects keep exec and
+// the ephemeral wxnet CONNECT proxy. Older credentials without a kind fall back to detection.
 func devRunIsFrontend(env *Env, target devRunTarget) bool {
-	if target.Kind != "" {
-		return target.Kind == "frontend"
+	if target.Kind == "frontend" {
+		return true
 	}
-	project, err := projectdetect.Detect(env.CWD)
-	return err == nil && project.Framework != projectdetect.FrameworkNone
+	project, err := projectdetect.DetectForKind(env.CWD, target.Kind)
+	if err != nil {
+		return false
+	}
+	if target.Kind == "mobile" {
+		return isMobileFramework(project.Framework)
+	}
+	if target.Kind != "" {
+		return false
+	}
+	return project.Framework != projectdetect.FrameworkNone
 }
 
 // devRunProxyMissing names the dev-server config that does not forward /__westyx, or "".
 func devRunProxyMissing(dir string) string {
-	project, err := projectdetect.Detect(dir)
+	return devRunProxyMissingForKind(dir, "")
+}
+
+func devRunProxyMissingForKind(dir, kind string) string {
+	project, err := projectdetect.DetectForKind(dir, kind)
 	if err != nil {
 		return ""
 	}
@@ -143,6 +170,8 @@ func devRunProxyMissing(dir string) string {
 		return missingMarker(dir, cmp.Or(project.FrameworkConfig, "vite.config.ts"))
 	case projectdetect.FrameworkNext:
 		return missingMarker(dir, cmp.Or(project.FrameworkConfig, "next.config.mjs"))
+	case projectdetect.FrameworkExpo, projectdetect.FrameworkReactNative:
+		return missingMarker(dir, cmp.Or(project.FrameworkConfig, "metro.config.js"))
 	default:
 		return ""
 	}

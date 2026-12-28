@@ -239,3 +239,117 @@ func relayMockDataStream(stream *yamux.Stream, backendAddr string, allow func(pr
 	}()
 	_, _ = io.Copy(stream, raw)
 }
+
+func runMobileWithHubTest(t *testing.T, files map[string]string) (extra []string, sessionBody string) {
+	t.Helper()
+	caCert, caKey, caPEM := makeTestCA(t)
+	dir := t.TempDir()
+	hubCAFile := filepath.Join(dir, "hub-ca.pem")
+	nexusCAFile := filepath.Join(dir, "nexus-ca.pem")
+	if err := os.WriteFile(hubCAFile, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nexusCAFile, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backendCert := makeTestServerCert(t, caCert, caKey, "mob.nexus.internal")
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	backend.TLS = &tls.Config{Certificates: []tls.Certificate{backendCert}, MinVersion: tls.VersionTLS13}
+	backend.StartTLS()
+	defer backend.Close()
+
+	hub := startMockDataHub(t, caCert, caKey, backend.Listener.Addr().String(), func(req proto.StreamOpenRequest) bool {
+		return req.TargetHost == "mob.nexus.internal" && req.Channel == proto.ChannelData
+	})
+	defer hub.Close()
+
+	cwd := filepath.Join(dir, "app")
+	writeRunConfig(t, cwd, "workspace {\n  tenant = \"acme\"\n  project = \"mob\"\n}\nrun {\n  default_script = \"start\"\n}\nscript \"start\" {\n  command = \"echo ok\"\n  service = \"mobile-app\"\n}\n")
+	writeRunWx(t, cwd, ".wx", minimalWx)
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(cwd, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	credsDir := filepath.Join(dir, "creds")
+	if err := devcreds.Save(credsDir, []devcreds.Entry{{
+		ServiceName: "mobile-app",
+		Endpoint:    "https://mob.nexus.internal",
+		Token:       "dev-tok",
+		ExpiresAt:   time.Now().Add(time.Hour),
+		ServiceKind: "mobile",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	env := &Env{
+		CWD:        cwd,
+		CredsDir:   credsDir,
+		HubURL:     hub.URL,
+		HubCACert:  hubCAFile,
+		CACertFile: nexusCAFile,
+		Out:        &bytes.Buffer{},
+		Err:        &bytes.Buffer{},
+		TicketMinter: func(_ context.Context) (string, error) {
+			return "ticket-dev-run", nil
+		},
+	}
+	err := RunDevRun(context.Background(), env, fakeDevRunServiceAPI{
+		svc: api.Service{ID: "s-1", Name: "mobile-app", Endpoint: "https://mob.nexus.internal", Kind: "mobile"},
+	}, "", "",
+		func(_, e []string, _ string) error {
+			t.Error("expected supervised RunScript, not ExecScript")
+			extra = e
+			return nil
+		},
+		func(_, e []string, _ string) error {
+			extra = e
+			if b := envValue(e, devBrokerEnv); b != "" {
+				resp, reqErr := http.Get(b + "/__westyx/session")
+				if reqErr != nil {
+					t.Fatalf("GET session: %v", reqErr)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				sessionBody = string(body)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("RunDevRun: %v", err)
+	}
+	return extra, sessionBody
+}
+
+func TestDevRun_NativeMobileWithHubURL_StartsEphemeralProxy(t *testing.T) {
+	extra, _ := runMobileWithHubTest(t, map[string]string{
+		"Package.swift": "// swift-tools-version:5.9\n",
+	})
+	if envValue(extra, "WESTYX_CLOSED_NETWORK") != "true" {
+		t.Errorf("WESTYX_CLOSED_NETWORK = %q, want true", envValue(extra, "WESTYX_CLOSED_NETWORK"))
+	}
+	if envValue(extra, "WESTYX_PROXY_PORT") == "" {
+		t.Error("expected WESTYX_PROXY_PORT for native mobile with hub")
+	}
+	if envValue(extra, devBrokerEnv) != "" {
+		t.Error("expected no WESTYX_DEV_BROKER for native mobile")
+	}
+}
+
+func TestDevRun_ExpoWithHubURL_StartsBrokerWithRelativeAPIEndpoint(t *testing.T) {
+	extra, sessionBody := runMobileWithHubTest(t, map[string]string{
+		"package.json":    `{"scripts":{"start":"expo start"},"dependencies":{"expo":"~52.0.0"}}`,
+		"metro.config.js": "// proxies /__westyx\n",
+	})
+	if !strings.HasPrefix(envValue(extra, devBrokerEnv), "http://127.0.0.1:") {
+		t.Errorf("expected WESTYX_DEV_BROKER, got %q", envValue(extra, devBrokerEnv))
+	}
+	if envValue(extra, "WESTYX_PROXY_PORT") != "" {
+		t.Error("expected no WESTYX_PROXY_PORT for Expo dev broker mode")
+	}
+	if !strings.Contains(sessionBody, `"endpoint":"/__westyx/api"`) {
+		t.Errorf("expected relative /__westyx/api session endpoint, got %s", sessionBody)
+	}
+}
