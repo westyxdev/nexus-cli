@@ -141,16 +141,20 @@ func packageManager(dir string, pkg packageJSON) (manager, ambiguity string) {
 	}
 }
 
+func mobileFramework(pkg packageJSON, metro string) (Framework, string) {
+	if hasDependency(pkg, string(FrameworkExpo)) {
+		return FrameworkExpo, metro
+	}
+	if hasDependency(pkg, string(FrameworkReactNative)) || metro != "" {
+		return FrameworkReactNative, metro
+	}
+	return FrameworkNone, ""
+}
+
 func nodeFramework(dir string, pkg packageJSON, kind string) (Framework, string) {
 	metro := firstExisting(dir, "metro.config", "js", "cjs", "mjs", "ts")
 	if kind == "mobile" {
-		if hasDependency(pkg, "expo") {
-			return FrameworkExpo, metro
-		}
-		if hasDependency(pkg, "react-native") || metro != "" {
-			return FrameworkReactNative, metro
-		}
-		return FrameworkNone, ""
+		return mobileFramework(pkg, metro)
 	}
 	if exists(dir, "angular.json") {
 		return FrameworkAngular, "angular.json"
@@ -159,20 +163,14 @@ func nodeFramework(dir string, pkg packageJSON, kind string) (Framework, string)
 		return FrameworkNext, f
 	}
 	if kind != "frontend" && metro != "" {
-		if hasDependency(pkg, "expo") {
-			return FrameworkExpo, metro
-		}
-		return FrameworkReactNative, metro
+		return mobileFramework(pkg, metro)
 	}
 	if f := firstExisting(dir, "vite.config", "js", "mjs", "ts", "mts", "cjs"); f != "" {
 		return FrameworkVite, f
 	}
 	if kind != "frontend" {
-		if hasDependency(pkg, "expo") {
-			return FrameworkExpo, ""
-		}
-		if hasDependency(pkg, "react-native") {
-			return FrameworkReactNative, ""
+		if fw, cfg := mobileFramework(pkg, ""); fw != FrameworkNone {
+			return fw, cfg
 		}
 	}
 	if hasDependency(pkg, "vite") {
