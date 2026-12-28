@@ -145,11 +145,7 @@ func devRunIsFrontend(env *Env, target devRunTarget) bool {
 	return project.Framework != projectdetect.FrameworkNone
 }
 
-// devRunProxyMissing names the dev-server config that does not forward /__westyx, or "".
-func devRunProxyMissing(dir string) string {
-	return devRunProxyMissingForKind(dir, "")
-}
-
+// devRunProxyMissingForKind names the dev-server config that does not forward /__westyx, or "".
 func devRunProxyMissingForKind(dir, kind string) string {
 	project, err := projectdetect.DetectForKind(dir, kind)
 	if err != nil {

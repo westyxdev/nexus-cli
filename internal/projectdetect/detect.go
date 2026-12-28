@@ -47,8 +47,6 @@ type Project struct {
 	Ambiguity       string // why Command is empty although the stack is known, for the user
 }
 
-type detector func(dir string) (Project, bool, error)
-
 // Detect reads dir only (never its parents) and never executes anything.
 func Detect(dir string) (Project, error) {
 	return DetectForKind(dir, "")
